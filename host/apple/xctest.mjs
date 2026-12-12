@@ -164,6 +164,7 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([resolve(root, 'host/apple/tests/fixtures/quiet-edge.contract'), '-o', env[`${prefix}_QUIET_EDGE_PLAN`] = resolve(dir, 'quiet-edge.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/scroll-facts.contract'), '-o', env[`${prefix}_SCROLL_FACTS_PLAN`] = resolve(dir, 'scroll-facts.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/sheet-scroll.contract'), '-o', env[`${prefix}_SHEET_SCROLL_PLAN`] = resolve(dir, 'sheet-scroll.plan')]);
+  contract([resolve(root, 'host/apple/tests/fixtures/sheet-press.contract'), '-o', env[`${prefix}_SHEET_PRESS_PLAN`] = resolve(dir, 'sheet-press.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/scroll-clock.contract'), '-o', env[`${prefix}_SCROLL_CLOCK_PLAN`] = resolve(dir, 'scroll-clock.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/scroll-snap.contract'), '-o', env[`${prefix}_SCROLL_SNAP_PLAN`] = resolve(dir, 'scroll-snap.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/fixed-page.contract'), '-o', env[`${prefix}_FIXED_PAGE_PLAN`] = resolve(dir, 'fixed-page.plan')]);

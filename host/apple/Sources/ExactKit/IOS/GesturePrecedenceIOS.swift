@@ -16,6 +16,18 @@ extension NodeView {
     func stopsAtPress(_ gesture: UIGestureRecognizer) -> Bool {
         dragRecognizers.contains { $0 === gesture } || gesture === transformContact?.pinchRecognizer || gesture === reorderPress
     }
+    /// Whether a press between the touch and this node leaves the touch to
+    /// `gesture`: a `pan`'s, and the height drag a list or scroll shares with
+    /// its own pan. The scroll view begins over its pressable rows, so the
+    /// sheet it moves begins there too, as the painted host's `height_candidate`
+    /// lets a list handle pass a press. A text input still keeps the touch.
+    func passesPress(_ gesture: UIGestureRecognizer) -> Bool {
+        if gesture === layoutPanRecognizer { return true }
+        #if os(iOS)
+        if gesture === heightRecognizer, gesture is SheetScrollGesture { return true }
+        #endif
+        return false
+    }
     /// A press handler or text input strictly between the touch and this node.
     /// A `pan` passes a press (`presses: false`): it takes the touch once it
     /// begins, cancelling the press, as a draggable element hears a drag that
