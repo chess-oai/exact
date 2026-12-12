@@ -309,7 +309,9 @@ test('static watcher follows immediate creation, in-place edits, and directory r
 test('dev edits clear only their own errors while unrelated failures stay visible', async () => {
   let stream, overlay, envelope, plan, seq=0, swapErrors=[], reloaded=()=>{};
   const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
-  const context={TextEncoder,TextDecoder,URL,URLSearchParams,AbortController,setTimeout,clearTimeout,performance,
+  let discover;
+  const context={TextEncoder,TextDecoder,URL,URLSearchParams,AbortController,AbortSignal,clearTimeout,performance,
+    setTimeout:(fn,ms)=>ms===250?(discover=fn,0):setTimeout(fn,ms),
     console:{error(){}},location:{origin:'http://localhost',href:'http://localhost/',search:''},
     EventSource:class {constructor(){stream=this;}},
     // The app's root never says its first plan committed (`data-boot-ms`), so the client's render report waits (dev.js `watchBuild`).
@@ -327,19 +329,70 @@ test('dev edits clear only their own errors while unrelated failures stay visibl
   const send=message=>stream.onmessage({data:JSON.stringify(message)});
   const settled=async()=>{for(let i=0;i<10;i++)await new Promise(setImmediate);};
   const text=()=>overlay?.textContent??'';
-  const edited=async()=>{
+  const edit=()=>{
     plan=Uint8Array.of(++seq);
     const card={bytes:plan.length,sha256:hash(plan)};
     const dev={epoch:'a'.repeat(32),seq,generation:hash(JSON.stringify({assets:[],plan:card}))};
     envelope={exact:1,app:{id:'fixture'},dev,plan:{...card,url:'/app.plan'}};
+  };
+  const edited=async()=>{
+    edit();
     // The page fetches and hashes the generation before the host takes it, and crypto.subtle's digests
     // resolve on no fixed turn: wait for the host's reload, then the turns in which the page commits it.
     const reload=new Promise(resolve=>{reloaded=resolve;});
-    send({...dev,envelope:'/exact.json'});await reload;await settled();
+    send({...envelope.dev,envelope:'/exact.json'});await reload;await settled();
   };
   send({error:'Rust: unknown speed',source:'gpu'});
   await edited();
   assert.match(text(),/Rust: unknown speed/,'a valid plan does not fix Rust');
+  // A successful compile always reports its source. An unchanged design
+  // sends no batch, and restoring a plan's bytes needs no page reload.
+  let receive;
+  const child={stdout:{on(_,callback){receive=callback;}}};
+  const compiler = {
+    dev:child, me:child, push:send, buffered:'', console:{log(){}}, contractStamp:null, contractTreeStamp:null, contractError:null,
+    contractBytes:()=>'', contractInputsStamp:()=>'', early:null, designSource:null, compiledContract:null,
+    contractReady(){}, clients:new Set(), seq, pending:new Map(), assetsNeedRebuild:false, forma:null, designSnapshot:null,
+    announced:true, hello:()=>'', captureGeneration(){}, sayReady(){}, announcement:()=>envelope.dev,
+    ...unreached('scrubAsks','scrubShown','pushDesign','source','root','releaseMark'),
+  };
+  dev.runIn(dev.between("  let first = true;", "  dev.on('exit'"), compiler);
+  receive('error "broken design"\n');
+  assert.match(text(),/broken design/);
+  receive('source old-design same-contract\n');
+  assert.doesNotMatch(text(),/broken design/);
+  assert.match(text(),/Rust: unknown speed/);
+  receive('error "broken Contract"\n');
+  assert.match(text(),/broken Contract/);
+  receive('source old-design same-contract\n');
+  send({...envelope.dev,seq:++seq});
+  assert.doesNotMatch(text(),/broken Contract/);
+  assert.match(text(),/Rust: unknown speed/);
+  // The stream may have missed the repair. Its hello still names the last
+  // good plan when the compiler is failing.
+  const reconnect = () => dev.runIn(dev.between('    res.write(`data: ${hello(opened', '    for (const [stem, version] of gpuSides)'), {
+    ...compiler, opened:null, write:send,
+    res:{write:line=>stream.onmessage({data:line.slice(6)})}, hello:()=>JSON.stringify({hello:true,...envelope.dev}),
+  });
+  receive('error "missed repair"\n');
+  reconnect();
+  assert.match(text(), /missed repair/);
+  compiler.push = dev.run(dev.declarations("push")+"\nreturn push;", {clients:new Set(),failedPhase(){}}); // offline
+  receive('source old-design same-contract\nerror "new failure"\n');
+  reconnect();
+  assert.doesNotMatch(text(), /missed repair/);
+  assert.match(text(), /new failure/);
+  receive('source old-design same-contract\n');
+  reconnect();
+  assert.doesNotMatch(text(), /new failure/);
+  assert.match(text(), /Rust: unknown speed/);
+  compiler.push({error:'Rust build failed'});
+  compiler.push({error:'GPU build failed',source:'gpu'});
+  reconnect();
+  assert.match(text(),/Rust build failed/);
+  compiler.push(envelope.dev); // Rust restored the same generation while offline.
+  reconnect();
+  assert.doesNotMatch(text(),/Rust build failed/);
   send({error:'Contract: unknown argument'});
   assert.match(text(),/Rust: unknown speed/);
   assert.match(text(),/Contract: unknown argument/);
@@ -347,6 +400,30 @@ test('dev edits clear only their own errors while unrelated failures stay visibl
   assert.match(text(),/Contract: unknown argument/,'a valid GPU module does not fix Contract');
   assert.doesNotMatch(text(),/Rust: unknown speed/);
   await edited();assert.equal(text(),'');
+  const pending=edited();
+  send({error:'newer edit failed'});
+  await pending;
+  assert.match(text(),/newer edit failed/,'the preceding reload finished late');
+  send({...envelope.dev,hello:true});
+  assert.match(text(),/newer edit failed/,'a reconnect repeats the last good build');
+  send(envelope.dev); // The Rust producer announces the same sequence after a repair.
+  assert.equal(text(),'');
+  // Discovery can load a repair before the event stream reconnects.
+  const fetch=context.fetch;
+  for(const repaired of [false,true]){
+    edit();
+    context.fetch=async()=>new Response('',{status:503});
+    send({...envelope.dev,envelope:'/exact.json'});
+    await settled();
+    assert.match(text(),/503/);
+    send({error:'missed save'});
+    if(repaired) edit();
+    const reload=new Promise(resolve=>{reloaded=resolve;});
+    context.fetch=fetch;
+    await discover();await reload;await settled();
+    send({...envelope.dev,hello:true});
+    assert.equal(text().includes('missed save'),!repaired);
+  }
   send({error:'first error',source:'gpu'});send({error:'corrected error',source:'gpu'});
   assert.doesNotMatch(text(),/first error/);assert.match(text(),/corrected error/);
   overlay.onclick();assert.equal(text(),'');

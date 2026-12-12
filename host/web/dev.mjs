@@ -247,7 +247,7 @@ applyShaderTreeChange(app, resolve(dist,'shaders'), candidate => { for (const [n
 const clients = new Set();
 let seq = 0;
 const pending = new Map(); // seq -> { saved, ready }
-const push = (data) => { if (data.error) { failedPhase(data.error); push.refused = true; } else if (data.generation) push.refused = false; for (const res of clients) res.write(`data: ${JSON.stringify(data)}\n\n`); };
+const push = (data) => { if (data.error) { failedPhase(data.error); if (!data.source) push.refused = data.error; } else if (data.generation) push.refused = null; for (const res of clients) res.write(`data: ${JSON.stringify(data)}\n\n`); };
 // The live table (LLP 1121 stage 4): a value-only design edit publishes no
 // plan; its batch goes to every build, and its snapshot is kept for a build
 // that connects (or missed a batch) until the next plan.
@@ -527,7 +527,7 @@ function captureGeneration(reuseCurrentAssets = false, tableUpdate = null) {
 
 // A ready line waits for the server to listen ([::1] too) and its doors to open: a test or an agent connects on it.
 let dev = null; let announced = false, listening = false; const readyLines = [], sayReady = line => { if (listening) console.log(line); else readyLines.push(line); };
-let contractStamp, contractTreeStamp, compiledContract; const readinessContracts = new Set([source]);
+let contractStamp, contractTreeStamp, compiledContract, contractError = null; const readinessContracts = new Set([source]);
 const contractBytes = () => { try { return createHash('sha256').update(readFileSync(source)).digest('hex'); } catch { return null; } };
 const contractInputsStamp = () => createHash('sha256').update([...readinessContracts].sort().map(path => { try { return path + ':' + readFileSync(path); } catch { return path + ':missing'; } }).join('\0')).digest('hex');
 function contractReady(compiled = compiledContract) { contractStamp = compiled; contractTreeStamp = contractInputsStamp(); early?.phase('contract', compiled === contractBytes() ? 'ready' : 'build'); }
@@ -556,8 +556,16 @@ function startCompiler() {
     buffered = lines.pop();
     for (const line of lines) {
       const [kind, ...rest] = line.split(' ');
-      if (kind === 'source') { designSource = rest[0] === '-' ? null : rest[0]; compiledContract = rest[1]; } // the design bytes the build compiled (LLP 1122 D5; the patch gate)
-      else if (kind === 'scrubbed') {
+      if (kind === 'source') {
+        designSource = rest[0] === '-' ? null : rest[0]; // LLP 1122 D5
+        compiledContract = rest[1];
+        // A successful build can restore the running plan or send no design batch.
+        if (contractError) {
+          contractError = null;
+          contractReady();
+          push({ error: null, source: 'contract' });
+        }
+      } else if (kind === 'scrubbed') {
         let reply;
         try { reply = JSON.parse(rest.slice(1).join(' ')); } catch { reply = { error: 'an unreadable scrub reply' }; }
         scrubAsks.get(rest[0])?.(reply);
@@ -585,7 +593,8 @@ function startCompiler() {
         let error = rest.join(' ');
         try { error = JSON.parse(error); } catch { /* a plain message */ }
         console.log(`error: ${error}`);
-        push({ error });
+        contractError = error;
+        push({ error, source: 'contract' });
       }
     }
   });
@@ -1385,6 +1394,9 @@ const serve = async (req, res) => {
     opened = forma?.channel.open(write, { sequence: () => current?.seq }) ?? (servedAs != null ? await relayChannel(`http://127.0.0.1:${servedAs}`, write, 250, () => res.end()) : null);
     if (gone) { opened?.close(); return; }
     res.write(`data: ${hello(opened?.nonce)}\n\n`);
+    // A reconnect may have missed a repair and another failure.
+    if (compiledContract || contractError) write({ error: contractError, source: 'contract' });
+    if (push.refused !== undefined) write({ error: push.refused, source: 'build' });
     for (const [stem, version] of gpuSides) res.write(`data: ${JSON.stringify({gpu:version, ...(stem === 'gpu' ? {} : {module:stem.slice(4)})})}\n\n`);
     // A build that connects learns the design to run; one that runs another
     // fetches the snapshot (/__dev/design).

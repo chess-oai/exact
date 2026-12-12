@@ -78,6 +78,25 @@ fn builds_as_new(session: &mut Session, dir: &Path) {
 }
 
 #[test]
+fn restoring_the_same_source_after_a_read_error_clears_the_error() {
+    let dir = TestDir::new("exact-dev-inputs-read-error");
+    let app = dir.join("app.contract");
+    let mut session = Session::new(&app, dir.join("app.plan"));
+    fs::write(&app, GOOD).unwrap();
+    let first = session.poll::<NoData>().unwrap().unwrap();
+
+    // An in-place save stops midway through a UTF-8 character, then rolls back.
+    fs::write(&app, b"component App\n  view\n    text \"caf\xc3").unwrap();
+    assert!(session.poll::<NoData>().unwrap().is_err());
+    fs::write(&app, GOOD).unwrap();
+    let restored = session
+        .poll::<NoData>()
+        .expect("publish to clear the error");
+    assert_eq!(restored.unwrap().bytes, first.bytes);
+    assert!(session.poll::<NoData>().is_none());
+}
+
+#[test]
 fn a_used_file_saved_during_a_build_is_built_next() {
     let dir = TestDir::new("exact-dev-inputs-used");
     let app = dir.join("app.contract");

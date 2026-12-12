@@ -1363,34 +1363,35 @@ function settleBuild(dist) {
 export function appSources(app, out, { stat = true } = {}) {
   const real = (p) => { try { return realpathSync(p); } catch { try { return resolve(realpathSync(dirname(p)), basename(p)); } catch { return resolve(p); } } };
   const SKIP = new Set(['node_modules', 'target', 'test-results', 'playwright-report']), cargo = process.env.CARGO_TARGET_DIR ? real(process.env.CARGO_TARGET_DIR) : null;
-  let paths = [], newest = 0, root = real(app), output = real(out);
+  const paths = [], stamps = new Map(), root = real(app), output = real(out);
+  let newest = 0;
   const walk = (dir) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const path = resolve(dir, e.name);
       if (SKIP.has(e.name) || (cargo && within(cargo, path)) || (e.name.startsWith('.') && !e.name.startsWith('.env')) || e.name.endsWith('.d.ts') || within(output, path) || path.startsWith(`${output}.`)) continue;
-      if (e.isDirectory()) walk(path); else if (e.isFile()) { paths.push(slashRelative(root, path)); if (stat) newest = Math.max(newest, statSync(path).mtimeMs); }
+      if (e.isDirectory()) walk(path);
+      if (!e.isFile()) continue;
+      paths.push(slashRelative(root, path));
+      if (!stat) continue;
+      const { mtimeMs, ctimeMs, size, ino } = statSync(path);
+      newest = Math.max(newest, mtimeMs);
+      stamps.set(path, `${mtimeMs}:${ctimeMs}:${size}:${ino}`);
     }
   };
-  walk(root); return { newest, digest: sha256(Buffer.from(paths.sort().join('\n'))) };
+  walk(root); return { newest, stamps, digest: sha256(Buffer.from(paths.sort().join('\n'))) };
 }
 
-/** For a build whose app's sources are beside it, as `settleBuild` builds a changed setting again: a function a
- * request for a page awaits (`asksPage`), which builds the site again once a source changed since the build or one
- * came or went (`appSources`), as a framework's dev server does, or once another build with other settings replaced it
- * (a test run's, for its own API), and answers the build's output when it failed (null when it built or nothing
- * changed). Null for a build without its sources (a site copied to a host), which is served as it is. `build` runs one
- * build and answers its exit code and output; a test gives its own.
- *
- * A build this server ran covers the sources as they were when it started, not when it wrote its receipt: a save
- * during the build is newer than the first and older than the second, so the server builds once more before the
- * requests waiting on it are answered. A build it did not run is taken to cover what its receipt's time does. */
+/** Page requests wait here for a rebuild after a source or setting changes.
+ * Return the failure output or null on success. A copied site without sources has no rebuild hook.
+ * Compare files individually across our builds since a newer file can hide an edit to another.
+ * Use an external build's receipt time only until the first scan records its files. */
 export function rebuildOnChange(dist, build = null) {
-  let marker;
-  try { marker = JSON.parse(readFileSync(resolve(dist, '.exact-build.json'), 'utf8')); } catch { return null; }
-  const source = sourcesOf(dist, marker.app?.id), app = source?.dir;
-  if (!app || (!marker.release && resolve(dist) !== webDist())) return null;
+  const out = resolve(dist), file = resolve(out, '.exact-build.json');
+  const readMarker = () => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
+  const receipt = () => { try { return statSync(file).mtimeMs; } catch { return 0; } };
+  const marker = readMarker(), source = sourcesOf(dist, marker?.app?.id), app = source?.dir;
+  if (!app || (!marker.release && out !== webDist())) return null;
   const env = rebuildEnvironment(source, dist, marker.release);
-  const out = resolve(dist), receipt = () => { try { return statSync(resolve(dist, '.exact-build.json')).mtimeMs; } catch { return 0; } };
   const target = marker.target === 'js' ? [] : ['--wasm'], release = marker.release ? ['--out', dist] : [];
   build ??= () => new Promise((done) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL('./build.mjs', import.meta.url)), app, ...target, ...release],
@@ -1399,20 +1400,27 @@ export function rebuildOnChange(dist, build = null) {
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => { said += d; });
     child.on('close', (code) => done({ code, said }));
   });
-  // `covered`: the newest source time the served build includes; `ours`: the receipt time this server's last build
-  // wrote, which tells a receipt another build wrote apart.
-  let covered = receipt(), ours = null, checked = 0, running = null;
-  const newer = (sources) => sources.newest > (receipt() === ours ? covered : Math.max(covered, receipt()));
-  const readMarker = () => {
-    try { return JSON.parse(readFileSync(resolve(out, '.exact-build.json'), 'utf8')); } catch { return null; }
+  let covered, checked = 0, running = null;
+  const changed = ({ newest, stamps }, at = receipt()) => {
+    if (at !== covered?.at) {
+      if (newest > at) return true;
+      covered = { stamps, at };
+      return false;
+    }
+    for (const [path, stamp] of stamps) if (covered.stamps.get(path) !== stamp) return true;
+    return stamps.size !== covered.stamps.size;
   };
-  const linkedChanged = card => !card || linkedSourcesChanged(app, out, card.linkedSources);
+  const current = (sources, card) => !changed(sources) && sources.digest === card?.sources && !linkedSourcesChanged(app, out, card.linkedSources);
   const again = async () => {
     for (;;) {
-      const basis = appSources(app, out).newest, { code, said } = await build();
-      if (code !== 0) { console.error(said.trimEnd()); return said; }
-      covered = basis; ours = receipt();
-      if (!newer(appSources(app, out)) && !linkedChanged(readMarker())) return null;
+      const { stamps } = appSources(app, out), { code, said } = await build();
+      if (code !== 0) {
+        checked = 0; // A throttled check would serve the stale page as a success.
+        console.error(said.trimEnd());
+        return said || 'The build exited without diagnostics.';
+      }
+      covered = { stamps, at: receipt() };
+      if (current(appSources(app, out), readMarker())) return null;
       console.log(`${app}: a source changed while it built: building it again`);
     }
   };
@@ -1421,10 +1429,9 @@ export function rebuildOnChange(dist, build = null) {
     if (Date.now() - checked < 300) return null;
     checked = Date.now();
     const card = readMarker(), settings = settingChanges(card?.env ?? {}, env, app);
-    const sources = appSources(app, out);
     // Older local release receipts did not record their package imports.
     const legacy = card?.release && card.target === 'js' && !('linkedSources' in card);
-    if (!legacy && !settings.length && !newer(sources) && sources.digest === card?.sources && !linkedChanged(card)) return null;
+    if (!legacy && !settings.length && current(appSources(app, out), card)) return null;
     console.log(`${app}: ${settings.length ? `the build has other settings than this server (${settings.map((c) => c.name).join(', ')})` : 'a source changed since the build'}: building it again`);
     running = again().finally(() => { running = null; });
     return running;

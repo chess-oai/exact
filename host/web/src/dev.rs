@@ -495,7 +495,6 @@ impl Session {
         if !self.failed && self.stamp == Some(stamp) && !uses_changed {
             return None;
         }
-        self.stamp = Some(stamp);
         // Each file is marked and stamped before the build reads it, the
         // root before it is read here: a save from then on is a change on
         // the next poll. A static build is polled once, so it watches
@@ -506,14 +505,19 @@ impl Session {
         let src = match std::fs::read_to_string(&self.source) {
             Ok(s) => s,
             Err(e) => {
+                // Publish again when the root is readable, even if the
+                // editor restored the last compiled bytes.
+                self.stamp = None;
                 self.failed = true;
                 return Some(Err(format!("{}: {e}", self.source.display())));
             }
         };
-        if self.last.as_deref() == Some(src.as_str()) && !uses_changed {
+        let same_source =
+            self.stamp.replace(stamp).is_some() && self.last.as_deref() == Some(src.as_str());
+        if same_source && !uses_changed {
             return None;
         }
-        let design_only = design_only && self.last.as_deref() == Some(src.as_str());
+        let design_only = design_only && same_source;
         self.last = Some(src.clone());
         let saved = edited.map_or(stamp.0, |edited| edited.max(stamp.0));
         let pre_stamped = root.map(|root| {
