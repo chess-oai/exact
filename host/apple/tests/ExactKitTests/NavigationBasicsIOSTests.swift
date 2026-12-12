@@ -111,7 +111,8 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertGreaterThan(p.viewport.contentSize.height, p.viewport.bounds.height)
         let route = try XCTUnwrap(p.navigationHost.primaryNavigation?.topViewController as? RouteController)
         XCTAssertEqual(p.owners.told[route.node.id]?.block, .size(p.owners.block(in: route.view).size), "the editing route receives its keyboard allocation")
-        XCTAssertLessThan(route.node.bounds.height, p.viewportSize.height, "the native container stays full size around the editing route")
+        // The route's native view covers the band its scroller reaches (LLP 1123 D13)
+        XCTAssertLessThan(route.node.laidOutBox.height, p.viewportSize.height, "the native container stays full size around the editing route")
         let before = try XCTUnwrap(p.owners.told[route.node.id]?.placement).rect
         let editorFrame = field.convert(field.bounds, to: window)
         p.viewport.setContentOffset(CGPoint(x: 0, y: 100), animated: false)
