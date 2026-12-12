@@ -385,29 +385,26 @@ final class SearchKeyboardIOSTests: XCTestCase {
     func testScriptReplacementDuringCloseSurvivesDismissal() throws {
         guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents search in a scene's window") }
         let draft = try draftSearch()
-        let controller = draft.search.controller
         typeSearch("xyz", in: draft)
         waitForPresentation(draft)
 
-        // 1. `replaceFieldValue` while close is in flight (as when a `cancel` action replaces text without undo).
-        draft.search.willDismissSearchController(controller)
-        XCTAssertTrue(draft.search.dismissing)
-        draft.input.replaceFieldValue("kept-value")
-        draft.bar.text = "" // UIKit empties the bar before `didDismissSearchController`.
-        draft.search.didDismissSearchController(controller)
-        XCTAssertFalse(draft.search.dismissing)
+        // 1. `setRangeText` from the field's `input` action as it hears the close empty the field. The search's own
+        //    `willDismissSearchController` tells the app so as it resigns the editor: after it decides that the close
+        //    empties the field, and before UIKit empties the bar.
+        draft.session.presenter.press(try node(draft.session, "replace-on-clear").id)
+        draft.search.controller.isActive = false
+        waitForDismissal(draft)
         XCTAssertEqual(draft.bar.text, "kept-value", "didDismissSearchController must keep script-replaced text")
 
-        // 2. `replaceFieldRange` while close is in flight (with focused editor and undo step).
+        // 2. `setRangeText` from the field's `cancel` action, which the search's own `willDismissSearchController` runs
+        //    before it decides whether the close empties the field and before it resigns the editor
         typeSearch("abc", in: draft)
         waitForPresentation(draft)
-        draft.search.willDismissSearchController(controller)
-        XCTAssertTrue(draft.search.dismissing)
-        draft.input.replaceFieldRange("kept-range", selecting: FieldSelection(start: 10, end: 10),
-                                      fields: draft.session.presenter.fieldSelections)
-        draft.bar.text = ""
-        draft.search.didDismissSearchController(controller)
+        draft.session.presenter.press(try node(draft.session, "replace-on-cancel").id)
+        draft.search.controller.isActive = false
+        waitForDismissal(draft)
         XCTAssertEqual(draft.bar.text, "kept-range", "didDismissSearchController must keep replaceFieldRange text")
+        XCTAssertEqual(draft.slot("heard") as? String, "kept-range", "the app hears the replacement, not the close's emptying")
     }
 
     /// The bar's search field does not share edit state with its hidden page `UITextField`:
