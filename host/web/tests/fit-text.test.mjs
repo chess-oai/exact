@@ -152,7 +152,7 @@ engineTest.chromium('fitText measures offscreen, fits padded flex rows, and pres
           assert('transition-self-kept', tBefore && tAfter === tBefore && tAfter.playState === 'running', { tBefore: tBefore?.playState, tAfter: tAfter?.playState });
 
           // Ancestor horizontal scrollLeft and sibling vertical scrollTop stay intact.
-          host.innerHTML = '<div id="hs" style="width:200px;overflow-x:auto"><div style="display:flex;width:600px;gap:12px"><div style="width:300px;flex-shrink:0">Left</div><span id="t" style="display:block;font-size:32px;white-space:nowrap;--exact-fit:shrink">Wide text in scroller</span></div></div>';
+          host.innerHTML = '<div id="hs" style="width:200px;overflow-x:auto"><div style="display:flex;width:800px;gap:12px"><div style="width:300px;flex-shrink:0">Left</div><span id="t" style="display:block;font-size:32px;white-space:nowrap;--exact-fit:shrink">Wide text in scroller</span></div></div>';
           const hs = document.getElementById('hs');
           hs.scrollLeft = 150;
           refitTexts();
@@ -445,47 +445,45 @@ engineTest.chromium('installFits coalesces tree updates in rAF, batches reads/wr
     const checks = await page.evaluate(async () => {
       const { after, flushFits, rootEl, ticker, labels, nextFrames, ink, stats } = globalThis.__fitCtx;
       const out = {};
+      const commit = frames => {
+        for (const f of after) f();
+        return nextFrames(frames);
+      };
 
-      // 1. Editing one label refits only that label.
+      // Editing one label refits only that label.
       stats.reads = stats.gcs = stats.probes = stats.writes = 0;
+      const original = labels[0].textContent;
       const z0Before = parseFloat(labels[0].style.zoom);
       labels[0].textContent = '$999,999,999.99 — Even Wider Label';
-      for (const f of after) f();
-      await nextFrames(2);
+      await commit(2);
       out.singleEdit = { reads: stats.reads, writes: stats.writes, shrank: parseFloat(labels[0].style.zoom) < z0Before };
 
-      // 2. Toggle --exact-fit off, verify idle tick does 0 work, then toggle back on.
-      labels[1].style.setProperty('--exact-fit', 'none');
+      // Restoring cached text must measure that text at scale, not the previous edit.
+      labels[0].textContent = original;
       for (const f of after) f();
-      await nextFrames(2);
+      const deferred = parseFloat(labels[0].style.zoom) < z0Before;
+      flushFits();
+      out.flushSync = { deferred, restored: parseFloat(labels[0].style.zoom) === z0Before };
+
+      // Toggle --exact-fit off, verify idle tick does 0 work, then toggle back on.
+      labels[1].style.setProperty('--exact-fit', 'none');
+      await commit(2);
       const zoomOff = labels[1].style.zoom;
       stats.reads = stats.gcs = stats.probes = stats.writes = 0;
       ticker.textContent = 'Tick: off';
-      for (const f of after) f();
-      await nextFrames(2);
+      await commit(2);
       const offIdle = { ...stats };
       labels[1].style.setProperty('--exact-fit', 'shrink');
-      for (const f of after) f();
-      await nextFrames(2);
+      await commit(2);
       out.modeToggle = { zoomOff, offIdle, restored: parseFloat(labels[1].style.zoom) < 1 };
 
-      // 3. Font style change invalidates probe cache and refits.
+      // Font style change invalidates probe cache and refits.
       const z2Before = parseFloat(labels[2].style.zoom);
       labels[2].style.letterSpacing = '6px';
-      for (const f of after) f();
-      await nextFrames(2);
+      await commit(2);
       out.fontChange = parseFloat(labels[2].style.zoom) < z2Before;
 
-      // 4. flushFits() synchronously settles a pending rAF commit without waiting for a frame.
-      const z3Before = parseFloat(labels[3].style.zoom);
-      labels[3].textContent = '$888,888,888.88 — Flushed Immediately';
-      for (const f of after) f();
-      const beforeFlush = parseFloat(labels[3].style.zoom);
-      flushFits();
-      const afterFlush = parseFloat(labels[3].style.zoom);
-      out.flushSync = { deferred: beforeFlush === z3Before, flushed: afterFlush < z3Before };
-
-      // 5. Pure stylesheet width change (no inline style or class mutation) refits via ResizeObserver.
+      // Pure stylesheet width change (no inline style or class mutation) refits via ResizeObserver.
       const cssBox = document.createElement('div');
       cssBox.className = 'css-box';
       const cssLabel = document.createElement('span');
@@ -493,8 +491,7 @@ engineTest.chromium('installFits coalesces tree updates in rAF, batches reads/wr
       cssLabel.textContent = 'Caltrain Schedule';
       cssBox.append(cssLabel);
       rootEl.append(cssBox);
-      for (const f of after) f();
-      await nextFrames(3);
+      await commit(3);
       const wideZoom = cssLabel.style.zoom;
       document.getElementById('dyn-css').textContent = '.css-box{width:180px;}';
       await nextFrames(3);
@@ -504,7 +501,7 @@ engineTest.chromium('installFits coalesces tree updates in rAF, batches reads/wr
       await nextFrames(3);
       out.cssResize = { wideZoom, narrowShrank: parseFloat(narrowZoom) < 1 && narrowFits, unzoomed: cssLabel.style.zoom === '' };
 
-      // 6. Flex-row sibling growth and display:none -> block refit via ResizeObserver.
+      // Flex-row sibling growth and display:none -> block refit via ResizeObserver.
       const row = document.createElement('div');
       row.style.cssText = 'display:flex;width:350px;gap:8px;align-items:center';
       const sib = document.createElement('span');
@@ -517,8 +514,7 @@ engineTest.chromium('installFits coalesces tree updates in rAF, batches reads/wr
       rowLabel.textContent = 'Caltrain Express';
       row.append(sib, hiddenSib, rowLabel);
       rootEl.append(row);
-      for (const f of after) f();
-      await nextFrames(3);
+      await commit(3);
       const rowZoom1 = rowLabel.style.zoom ? parseFloat(rowLabel.style.zoom) : 1;
       sib.textContent = 'Long Status Badge';
       await nextFrames(3);
@@ -530,19 +526,18 @@ engineTest.chromium('installFits coalesces tree updates in rAF, batches reads/wr
       const rowFits3 = ink(rowLabel).right <= row.getBoundingClientRect().right + 0.5;
       out.flexSibling = { shrankOnGrow: rowZoom2 < rowZoom1 && rowFits2, shrankOnReveal: rowZoom3 < rowZoom2 && rowFits3 };
 
-      // 7. Fitted element hidden (display:none) then shown refits via ResizeObserver.
+      // Fitted element hidden (display:none) then shown refits via ResizeObserver.
       const hid = document.createElement('span');
       hid.style.cssText = 'display:none;width:160px;font-size:40px;white-space:nowrap;--exact-fit:shrink';
       hid.textContent = '00:00:48.12';
       rootEl.append(hid);
-      for (const f of after) f();
-      await nextFrames(3);
+      await commit(3);
       const hidWhileNone = hid.style.zoom;
       hid.style.display = 'block';
       await nextFrames(3);
       out.hiddenReveal = { hidWhileNone, revealedShrank: parseFloat(hid.style.zoom) < 1 };
 
-      // 8. Window resize event after :root font-size change refits.
+      // Window resize event after :root font-size change refits.
       const remBox = document.createElement('div');
       remBox.style.cssText = 'width:260px';
       const remLabel = document.createElement('span');
@@ -550,8 +545,7 @@ engineTest.chromium('installFits coalesces tree updates in rAF, batches reads/wr
       remLabel.textContent = 'Caltrain Schedule';
       remBox.append(remLabel);
       rootEl.append(remBox);
-      for (const f of after) f();
-      await nextFrames(3);
+      await commit(3);
       const remZoom16 = remLabel.style.zoom;
       document.documentElement.style.fontSize = '32px';
       window.dispatchEvent(new Event('resize'));
@@ -568,13 +562,11 @@ engineTest.chromium('installFits coalesces tree updates in rAF, batches reads/wr
       await nextFrames(3);
       out.fontsLoadingDone = stats.probes > 0;
 
-      // 9. Removing all fitted nodes cleans up state so subsequent ticks do 0 work.
+      // Removing all fitted nodes cleans up state so subsequent ticks do 0 work.
       rootEl.textContent = '';
-      for (const f of after) f();
-      await nextFrames(2);
+      await commit(2);
       stats.reads = stats.gcs = stats.probes = stats.writes = 0;
-      for (const f of after) f();
-      await nextFrames(2);
+      await commit(2);
       out.afterRemove = { ...stats };
       return out;
     });
@@ -582,7 +574,7 @@ engineTest.chromium('installFits coalesces tree updates in rAF, batches reads/wr
     expect(checks.singleEdit).toEqual({ reads: 1, writes: 1, shrank: true });
     expect(checks.modeToggle).toEqual({ zoomOff: '', offIdle: { reads: 0, gcs: 0, probes: 0, writes: 0 }, restored: true });
     expect(checks.fontChange).toBe(true);
-    expect(checks.flushSync).toEqual({ deferred: true, flushed: true });
+    expect(checks.flushSync).toEqual({ deferred: true, restored: true });
     expect(checks.cssResize).toEqual({ wideZoom: '', narrowShrank: true, unzoomed: true });
     expect(checks.flexSibling).toEqual({ shrankOnGrow: true, shrankOnReveal: true });
     expect(checks.hiddenReveal).toEqual({ hidWhileNone: '', revealedShrank: true });

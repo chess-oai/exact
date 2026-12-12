@@ -603,8 +603,10 @@ function fitMeasureBatch(elements, doc, win, rootKey, track = true) {
     plannedZoom.set(el, nextZoom ? parseFloat(nextZoom) : 1);
     writes.push({ el, nextZoom, natural, room, rootSize, fontKey, lang, text, hasAtomic, watch, watchZero });
   }
-  if (probeBox && !probeBox.shadow) {
-    probeBox.probe.textContent = "";
+  // A sibling may have used the probe too. Its owner is valid only within this batch.
+  probeBox ??= fitMeasurers.get(doc);
+  if (probeBox) {
+    if (!probeBox.shadow) probeBox.probe.textContent = "";
     probeBox.owner = null;
   }
   for (const w of writes) {
