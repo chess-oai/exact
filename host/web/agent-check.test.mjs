@@ -241,7 +241,7 @@ const VERSES = `component VerseFixture
     column testId="root" padding=16 width=240
       text testId="chapter"
         text "1 " press=tap(1) testId="number-1" font-weight=700
-        text "In the beginning God created the heaven and the earth. " press=tap(1) testId="verse-1"
+        text "In the beginning God created the heaven and the\\nearth. " white-space="pre-line" press=tap(1) testId="verse-1"
         text "2 " press=tap(2) testId="number-2" font-weight=700
         text "And the earth was without form, and void; and darkness was upon the face of the deep. " press=tap(2) testId="verse-2"
         text "3 " press=tap(3) testId="number-3" font-weight=700
@@ -829,7 +829,7 @@ test('pressable runs of a paragraph are targets in a sentence, judged by their l
     const found = judge(obs, null).map((f) => `${[...ids].find(([, id]) => id === f.id)?.[0]} ${f.kind}`);
     // The verses wrap into each other's lines and are drawn once: nothing. The nudged run is drawn over "Light ".
     expect(found.sort()).toEqual(['before covered', 'before overlap']);
-    // Judged by their boxes, the runs that share a line overlapped, and a finger at a wrapped run's box's middle met the next.
+    // The break before "earth." leaves room for the second verse on that line, so their boxes overlap even when the font changes.
     const boxes = judge({ ...obs, items: obs.items.map(({ lines, ...it }) => it) }, null).filter((f) => f.kind === 'overlap').map((f) => f.id);
     expect(boxes).toContain(ids.get('verse-1'));
     expect(item('verse-1').cover).toBeUndefined();
