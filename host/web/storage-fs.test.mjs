@@ -96,10 +96,11 @@ test('a request body bounds only a file the app wrote, which IndexedDB reads who
       const written = await store.blob('app:/data/written', '', 8, 'exactBodyFrom', true).catch(e => e.code);
       const recorded = (await store.blob('app:/data/recorded.mp4', '', 8, 'exactBodyFrom', true)).blob.size;
       const image = await store.blob('app:/data/recorded.mp4', '', 8).catch(e => e.code);
-      return { written, recorded, image };
+      IDBObjectStore.prototype.get = IDBObjectStore.prototype.getKey = () => { throw new Error('realpath read the whole file'); };
+      return { written, recorded, image, path: await store.realpath('app:/data//written') };
     } finally { store.close(); }
   });
-  expect(result).toEqual({ written: 'too-large', recorded: 9, image: 'too-large' });
+  expect(result).toEqual({ written: 'too-large', recorded: 9, image: 'too-large', path: 'app:/data/written' });
 }, 60_000);
 
 test('a rename onto the other kind of entry is EISDIR or ENOTDIR, as rename(2) answers natively', async () => {
