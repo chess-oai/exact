@@ -290,6 +290,12 @@ fn the_drawn_line_hides_an_atoms_source_and_lists_the_atom() {
     let now = passive.now();
     passive.e.replace(3, 5, &[], SelectionMode::End, now);
     assert_eq!(passive.source(), "hi  now");
+
+    let multi = format!("**one\n{CITE}**\n\n{CITE}");
+    let lines = Page::open(&multi, "[]").e.lines();
+    assert_eq!(lines[1].atoms[0].3, exact_markdown::BOLD);
+    assert!(lines[2].atoms.is_empty());
+    assert_eq!(lines[3].atoms[0].3, exact_markdown::LINK);
 }
 
 #[test]

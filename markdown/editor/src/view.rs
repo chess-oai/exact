@@ -2,7 +2,7 @@
 //! cut into segments of one style, hidden syntax included. A host draws a
 //! line per `\n`-separated source line, so its text is always the source.
 
-use exact_markdown::{Paragraph, ParagraphKind as K};
+use exact_markdown::{Paragraph, ParagraphKind as K, Range};
 
 use crate::projection::Deco;
 use crate::text::utf8;
@@ -49,6 +49,18 @@ pub struct Line {
     /// The line's atoms (LLP 1045.000): `(start, end, kind, style)`, the
     /// style the span flags its whole label takes.
     pub atoms: Vec<(u32, u32, usize, u8)>,
+}
+
+// Each list is ordered and disjoint. Keep the entries crossing the right
+// boundary for the next query.
+fn overlapping<'a, T>(items: &mut &'a [T], within: Range, range: impl Fn(&T) -> Range) -> &'a [T] {
+    while items.first().is_some_and(|x| range(x).end <= within.start) {
+        *items = &items[1..];
+    }
+    &items[..items
+        .iter()
+        .take_while(|x| range(x).start < within.end)
+        .count()]
 }
 
 impl Editor {
@@ -127,63 +139,47 @@ impl Editor {
                 k += 1;
             }
         }
-        let (spans, runs) = (&st.spans, &proj.runs);
-        let (mut si, mut ri) = (0, 0);
+        let mut spans = st.spans.as_slice();
+        let mut runs = proj.runs.as_slice();
+        let mut atoms = st.atoms.as_slice();
         let mut lines = Vec::with_capacity(n);
         for (i, &a) in starts.iter().enumerate() {
             let b = end_of(i);
-            while si < spans.len() && spans[si].range.end <= a && spans[si].range.start < a {
-                si += 1;
-            }
-            while ri < runs.len() && runs[ri].end <= a {
-                ri += 1;
-            }
-            let here: Vec<_> = spans[si..]
-                .iter()
-                .take_while(|s| s.range.start < b)
-                .filter(|s| s.range.end > a)
-                .collect();
-            let hidden: Vec<_> = runs[ri..]
-                .iter()
-                .take_while(|r| r.start <= b)
-                .filter(|r| r.end > a)
-                .collect();
-            let boxes: Vec<_> = st
-                .atoms
-                .iter()
-                .filter(|x| x.range.start >= a && x.range.end <= b)
-                .collect();
-            let mut cuts = vec![a];
+            let bounds = Range::new(a, b);
+            let here = overlapping(&mut spans, bounds, |s| s.range);
+            let hidden = overlapping(&mut runs, bounds, |r| Range::new(r.start, r.end));
+            let boxes = overlapping(&mut atoms, bounds, |x| x.range);
+            let mut pending = boxes;
             let edges = here
                 .iter()
-                .filter(|s| {
-                    !boxes
-                        .iter()
-                        .any(|x| x.range.start < s.range.end && s.range.start < x.range.end)
-                })
+                .filter(|s| overlapping(&mut pending, s.range, |x| x.range).is_empty())
                 .flat_map(|s| [s.range.start, s.range.end])
                 .chain(hidden.iter().flat_map(|r| [r.start, r.end]))
                 .chain(boxes.iter().flat_map(|x| [x.range.start, x.range.end]));
-            for x in edges.chain([b]).map(|x| x.clamp(a, b)) {
-                if let Err(k) = cuts.binary_search(&x) {
-                    cuts.insert(k, x);
-                }
-            }
+            let mut cuts = Vec::with_capacity(2 * (1 + here.len() + hidden.len() + boxes.len()));
+            cuts.extend(edges.chain([a, b]).map(|x| x.clamp(a, b)));
+            cuts.sort_unstable();
+            cuts.dedup();
+            let (mut labels, mut marks, mut styles) = (boxes, hidden, here);
             let segments = cuts
                 .windows(2)
-                .map(|w| (w[0], w[1]))
-                .map(|(s, e)| {
-                    let boxed = boxes.iter().any(|x| x.range.start <= s && e <= x.range.end);
-                    let style = if boxed || hidden.iter().any(|r| r.start <= s && e <= r.end) {
+                .map(|w| {
+                    let (s, e) = (w[0], w[1]);
+                    let part = Range::new(s, e);
+                    let style = if !overlapping(&mut labels, part, |x| x.range).is_empty()
+                        || !overlapping(&mut marks, part, |r| Range::new(r.start, r.end)).is_empty()
+                    {
                         HIDDEN
                     } else {
-                        here.iter()
+                        overlapping(&mut styles, part, |sp| sp.range)
+                            .first()
                             .filter(|sp| sp.range.start <= s && e <= sp.range.end)
-                            .fold(0, |f, sp| f | sp.style)
+                            .map_or(0, |sp| sp.style)
                     };
                     (s, e, style)
                 })
                 .collect();
+            let mut formats = here;
             let mut line = Line {
                 start: a,
                 end: b,
@@ -197,11 +193,8 @@ impl Editor {
                     .iter()
                     .map(|x| {
                         // The formats every span over the atom shares.
-                        let style = here
+                        let style = overlapping(&mut formats, x.range, |sp| sp.range)
                             .iter()
-                            .filter(|sp| {
-                                sp.range.start < x.range.end && x.range.start < sp.range.end
-                            })
                             .map(|sp| sp.style)
                             .reduce(|f, g| f & g)
                             .unwrap_or(0);
