@@ -360,6 +360,7 @@ async function operate(op, path, bytes, scope, expect = null, range = null, read
           if (now.lastModified !== expect.modifiedMs || now.size !== expect.size) throw failure(`document ECHANGED: ${path} changed on disk since it was read`, 'ECHANGED');
         }
         const h = found.entry ?? await found.folder.getFileHandle(found.name, { create: true });
+        if (h[commit]) return h[commit](bytes, op === 'appendFile');
         const w = await h.createWritable({ keepExistingData: op === 'appendFile' });
         try {
           if (op === 'appendFile') await w.seek((await h.getFile()).size);
@@ -474,15 +475,19 @@ async function observe(path, recursive, scope, changed) {
 // can't be removed (InvalidModificationError). A file's `lastModified` changes
 // only when a write closes, later than the one it replaces, so a write that
 // expects what was read (`ECHANGED`) compares with something stable.
-function memoryFile(name, data = new Uint8Array()) {
-  let modified = Date.now(), snapshot = new File([data], name, { lastModified: modified });
+const commit = Symbol();
+function memoryFile(name, data = new Uint8Array(), download = false) {
+  let snapshot = new File([data], name, { lastModified: Date.now() });
   return { kind: 'file', name, async getFile() { return snapshot; },
-    async createWritable({ keepExistingData = false } = {}) {
-      let at = 0, next = keepExistingData ? new Uint8Array(await snapshot.arrayBuffer()) : new Uint8Array();
-      return { async seek(n) { at = n; }, async write(d) {
-        const b = new Uint8Array(await new Blob([d]).arrayBuffer()), out = new Uint8Array(Math.max(next.length, at + b.length));
-        out.set(next); out.set(b, at); next = out; at += b.length;
-      }, async close() { modified = Math.max(Date.now(), modified + 1); snapshot = new File([next], name, { lastModified: modified }); }, async abort() { next = new Uint8Array(); } };
+    [commit](bytes, append) {
+      const lastModified = Math.max(Date.now(), snapshot.lastModified + 1);
+      snapshot = new File(append ? [snapshot, bytes] : [bytes], name, { lastModified });
+      if (download) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(snapshot); a.download = name; a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+      }
+      return null;
     },
     async queryPermission() { return 'granted'; } };
 }
@@ -511,16 +516,6 @@ function memoryFolder(name, files) {
     },
     async *entries() { for (const e of [...children]) yield e; },
     async queryPermission() { return 'granted'; } };
-}
-// A save where the browser has no picker (D2's "else D3's download"): a
-// handle whose every write, once closed, downloads under its name.
-function downloadFile(name) {
-  const file = memoryFile(name), writable = file.createWritable;
-  file.createWritable = async (options) => {
-    const w = await writable(options);
-    return { ...w, async close() { await w.close(); const a = document.createElement('a'); a.href = URL.createObjectURL(await file.getFile()); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60_000); } };
-  };
-  return file;
 }
 const bytesOf = (b64) => { const raw = atob(b64 ?? ''), out = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i); return out; };
 // The driver's files and folders (`{ name, bytes }`, `{ name, files: [{ path, bytes }] }`) as handles.
@@ -1267,7 +1262,7 @@ globalThis.exact.documents = {
       async show(r, name) {
         const dispatch = since();
         if (!r.present) return dispatch(r.view, 27, '');
-        if (name === 'showSaveFilePicker' && typeof globalThis.showSaveFilePicker !== 'function') return chosen(dispatch, r.view, name, [downloadFile(r.suggestedName)]);
+        if (name === 'showSaveFilePicker' && typeof globalThis.showSaveFilePicker !== 'function') return chosen(dispatch, r.view, name, [memoryFile(r.suggestedName, undefined, true)]);
         const options = name === 'showSaveFilePicker' ? { suggestedName: r.suggestedName } : name === 'showOpenFilePicker' ? { multiple: r.multiple } : {};
         try {
           // Only the declared types, with no "All files" choice beside them, as the other hosts offer.

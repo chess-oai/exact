@@ -199,6 +199,7 @@ test('memoryFile reuses one immutable File snapshot across readRange calls and r
   const RealFile = globalThis.File;
   const constructed = [];
   class CountingFile extends RealFile {
+    arrayBuffer() { throw new Error('append must not read the previous file'); }
     constructor(bits, name, options) {
       super(bits, name, options);
       constructed.push({ name, size: this.size });
