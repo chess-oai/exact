@@ -722,6 +722,9 @@ extension NavigationHost: NavigationHosting {
             if #available(iOS 26.0, *), route.navigationItem.searchController === search.controller {
                 out.append((id, route.navigationItem.searchBarPlacementBarButtonItem))
             }
+            // The button a bar collapses the field into, as a folded iPhone Duo's floating bar does: UIKit links it to
+            // neither the field nor the placement item
+            if let collapsed = collapsedSearch(field) { out.append((id, collapsed.view)) }
         }
         return out
     }

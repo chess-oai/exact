@@ -670,7 +670,8 @@ package protocol NavigationHosting: AnyObject {
     /// sheet's, with the id of the node whose element `tree --ax` joins it to: the heading it shows, or the group its
     /// title view presses. A failure where the title lookup reached its limit.
     func drawnTitles() -> [(id: UInt32, title: Result<UIView, TitleLookupLimit>)]
-    /// Each route header's projected search field (and iOS 26+ placement button) with its authored `input` id.
+    /// Each route header's projected search field, its iOS 26+ placement item, and the control a bar collapses the
+    /// field into (`collapsedSearch`), with its authored `input` id.
     func projectedSearchObjects() -> [(id: UInt32, object: AnyObject)]
     #endif
     /// The tabs a route's search scope control shows, by segment; nil when

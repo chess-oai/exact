@@ -158,7 +158,8 @@ extension NavigationBarIOSTests {
     }
 
     /// A single stack's resting header search field (in UIKit's bottom bar on iOS 26+ as well as
-    /// stacked under a title) joins to its authored `input` node and reports its `testId` in `tree --ax`.
+    /// stacked under a title), or the button a bar collapses it into, joins to its authored `input` node
+    /// and reports its `testId` in `tree --ax`.
     func testSingleStackSearchFieldJoinsToInputAndReportsTestIdInAxTree() throws {
         guard let scene = hostedWindowScene() else {
             throw missing("scene", "UIKit lays out a single stack's bottom-bar search only in a scene")
@@ -185,14 +186,28 @@ extension NavigationBarIOSTests {
         let input = try XCTUnwrap(search.field)
         input.props["accessibilityLabel"] = "Search Chats"
         search.dress()
-        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.2))
 
         func assertSearchJoined(_ label: String) throws {
-            let ax = p.axElements(roots: p.accessibilitySurfaces)
-            let elems = (ax["elements"] as? [[String: Any]]) ?? []
-            let fieldElem = try XCTUnwrap(elems.first {
-                ($0["role"] as? String) == "textbox" && ($0["name"] as? String) == "Search Chats"
-            }, "\(label): missing Search Chats textbox in \(elems)")
+            // UIKit shows the field, named by the input's label, or the button a bar collapses it into, as a folded
+            // iPhone Duo's floating bar does. The case accepts the button wherever `collapsedSearch` finds one: it
+            // checks the walk's join, and `SearchLevelsIOSTests` checks the lookup's choice. The lookup finds the
+            // button once its glass has faded in and a touch reaches it, so each pass looks it up before it reads the
+            // tree, whose walk joins by the same lookup.
+            var elems: [[String: Any]] = [], button: UIView?
+            let expected = {
+                elems.first {
+                    button == nil ? ($0["role"] as? String) == "textbox" && ($0["name"] as? String) == "Search Chats"
+                        : ($0["role"] as? String) == "button" && ($0["name"] as? String) == button?.accessibilityLabel
+                }
+            }
+            waitFor("\(label): the tree holds the search UIKit shows", facts: {
+                "button \(String(describing: button)), elements \(elems.map { "\($0["role"] ?? "") \($0["name"] ?? "")" })"
+            }) {
+                button = p.navigationHost.collapsedSearch(input)?.view
+                elems = (p.axElements(roots: p.accessibilitySurfaces)["elements"] as? [[String: Any]]) ?? []
+                return expected() != nil
+            }
+            let fieldElem = try XCTUnwrap(expected(), "\(label): missing the search's \(button == nil ? "Search Chats textbox" : "button") in \(elems)")
             XCTAssertEqual(fieldElem["id"] as? UInt32, input.id, "\(label): joins to input #\(input.id), not root: \(fieldElem)")
             XCTAssertEqual(fieldElem["via"] as? String, "owner", "\(label): joined by owner: \(fieldElem)")
             XCTAssertEqual(fieldElem["testId"] as? String, "search", "\(label): reports authored testId: \(fieldElem)")
@@ -204,10 +219,11 @@ extension NavigationBarIOSTests {
         // Stacked under title placement too.
         route.navigationItem.preferredSearchBarPlacement = .stacked
         nav.view.layoutIfNeeded()
-        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
         try assertSearchJoined("stacked")
 
-        // Also verify `native.identifier` reads a UIView's accessibilityIdentifier when it differs from testId.
+        // Also verify `native.identifier` reads a UIView's accessibilityIdentifier when it differs from testId, where the
+        // field shows: a folded iPhone Duo's bar shows the button in both of the case's phases
+        guard p.navigationHost.collapsedSearch(input) == nil else { return }
         search.bindEditor().accessibilityIdentifier = "custom-hatch-search-id"
         let ax = p.axElements(roots: p.accessibilitySurfaces)
         let elems = (ax["elements"] as? [[String: Any]]) ?? []
