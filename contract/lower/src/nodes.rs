@@ -902,15 +902,15 @@ impl Lowerer<'_> {
             }
             let whole = true;
             let payload_ctrl = contract_syntax::payload_control(tag, attrs);
-            let cache_key = lower_cache::attr_key(
-                tag,
-                payload_ctrl,
-                a,
-                &font,
-                whole,
-                self.is_authored_whole(a),
-                self.svg_depth > 0,
-            );
+            // A literal substituted for a shared prop or derive lowers to a load of that instance's row,
+            // which an equal literal elsewhere (outside the instance's arm) must not reuse.
+            let cache_key = if self.sharing.shares_span(a.value.span()) {
+                None
+            } else {
+                let authored = self.is_authored_whole(a);
+                let svg = self.svg_depth > 0;
+                lower_cache::attr_key(tag, payload_ctrl, a, &font, whole, authored, svg)
+            };
             if !cache_key
                 .as_ref()
                 .is_some_and(|k| lower_cache::attr_get(k, &mut bindings))

@@ -84,6 +84,12 @@ pub(super) struct Sharing<'a> {
 }
 
 impl<'a> Sharing<'a> {
+    /// Whether an instance expression is registered at `span`: a read there may lower to a load
+    /// of its arm-owned row rather than to the expression's own code.
+    pub(crate) fn shares_span(&self, span: Span) -> bool {
+        self.by_span.contains_key(&span)
+    }
+
     pub(super) fn region_instance(&self, tag: u32, inherited: u32) -> u32 {
         self.regions.get(&tag).copied().unwrap_or(inherited)
     }

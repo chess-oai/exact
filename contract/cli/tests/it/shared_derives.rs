@@ -118,6 +118,24 @@ fn derives_in_stateless_arms_keep_their_owner_through_deeper_frames() {
     assert!(tree.contains("second!") && tree.contains("c!"), "{tree}");
 }
 
+/// A literal that lowered to a load of a child's arm-owned derive (`derive s = size`, `Box(size=40)`) was
+/// cached by its text, so an equal literal outside the arm (`height=40`) read that row and trapped.
+#[test]
+fn an_equal_literal_outside_an_arm_is_not_its_shared_derive() {
+    let src = "component App\n  state on = false\n  action flip\n    on = not on\n  view\n    column\n      if on\n        Box(size=40)\n      view height=40 press=flip testId=\"flip\"\ncomponent Box\n  props\n    size: number\n  derive s = size\n  view\n    view width=s height=s\n";
+    let mut runner = Runner::boot(
+        contract::compile(src).unwrap(),
+        boxed(Empty),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    tap(&mut runner, "flip");
+    assert!(!runner.is_poisoned());
+    assert!(runner.journal().all(|line| !line.contains("trapped")));
+}
+
 #[test]
 fn sharing_dependencies_does_not_depend_on_declaration_order() {
     let source = |derives: &str| {
