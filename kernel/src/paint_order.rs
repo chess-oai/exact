@@ -118,14 +118,16 @@ pub fn potentials(children: &[Child]) -> Potentials {
 /// a sibling that is positioned, stacks, is isolated or leaks; (b) a static,
 /// non-stacking child after a sibling that leaks.
 pub fn decide(children: &[(Own, Potentials)]) -> Vec<bool> {
-    let mut out = Vec::with_capacity(children.len());
+    decisions(children).collect()
+}
+
+fn decisions(children: &[(Own, Potentials)]) -> impl Iterator<Item = bool> + '_ {
     // Whether an earlier sibling is positioned, stacks, is isolated or leaks;
     // and whether one leaks.
     let (mut layered, mut leaked) = (false, false);
-    for &(own, pot) in children {
+    children.iter().map(move |&(own, pot)| {
         if own.outside {
-            out.push(false);
-            continue;
+            return false;
         }
         let free = !own.stacks;
         let stat = !own.positioned;
@@ -134,9 +136,8 @@ pub fn decide(children: &[(Own, Potentials)]) -> Vec<bool> {
         let leaks = stat && free && !isolated && pot.level0;
         layered |= own.positioned || own.stacks || isolated || leaks;
         leaked |= leaks;
-        out.push(isolated);
-    }
-    out
+        isolated
+    })
 }
 
 /// A child's place among its siblings (§2.4), as an integer twice the rank:
@@ -364,25 +365,9 @@ fn own_beside(arena: &NodeArena, slot: u32, beside_exclusion: bool) -> Own {
 impl Kernel {
     /// Every live node's [`Placed`] under every root, in one post-order pass.
     pub fn paint_order(&self) -> Vec<(ViewId, Placed)> {
-        let arena = self.arena();
-        let mut out = Vec::new();
-        for &root in arena.roots() {
-            let own_root = own(arena, root);
-            walk(arena, root, &mut out);
-            out.push((
-                arena.local_id(root),
-                Placed {
-                    isolated: false,
-                    rank: rank(&own_root, false),
-                    policy: own_root.policy,
-                },
-            ));
-        }
-        out
+        self.order(|_| None, |id, placed, _| (id, placed))
     }
-}
 
-impl Kernel {
     /// [`Kernel::paint_order`] for a caller that kept earlier answers:
     /// `known(view)` is a node's potentials when nothing under it changed
     /// since they were found. Such a node is decided among its siblings
@@ -393,91 +378,65 @@ impl Kernel {
         &self,
         known: &mut dyn FnMut(ViewId) -> Option<Potentials>,
     ) -> Vec<(ViewId, Placed, Potentials)> {
+        self.order(known, |id, placed, pot| (id, placed, pot))
+    }
+
+    fn order<T>(
+        &self,
+        mut known: impl FnMut(ViewId) -> Option<Potentials>,
+        answer: impl Fn(ViewId, Placed, Potentials) -> T,
+    ) -> Vec<T> {
         let arena = self.arena();
         let mut out = Vec::new();
+        let mut records = Vec::new();
+        let mut emit = |slot, own: Own, isolated, pot| {
+            let placed = Placed {
+                isolated,
+                rank: rank(&own, isolated),
+                policy: own.policy,
+            };
+            out.push(answer(arena.local_id(slot), placed, pot));
+        };
         for &root in arena.roots() {
-            let own_root = own(arena, root);
-            let pot = walk_reusing(arena, root, &mut out, known);
-            out.push((
-                arena.local_id(root),
-                Placed {
-                    isolated: false,
-                    rank: rank(&own_root, false),
-                    policy: own_root.policy,
-                },
-                pot,
-            ));
+            let pot = walk(arena, root, &mut records, &mut known, &mut emit);
+            emit(root, own(arena, root), false, pot);
         }
         out
     }
 }
 
-/// [`walk`], taking a child's potentials from `known` instead of walking it.
-fn walk_reusing(
+fn walk(
     arena: &NodeArena,
     slot: u32,
-    out: &mut Vec<(ViewId, Placed, Potentials)>,
-    known: &mut dyn FnMut(ViewId) -> Option<Potentials>,
+    records: &mut Vec<(Own, Potentials)>,
+    known: &mut impl FnMut(ViewId) -> Option<Potentials>,
+    emit: &mut impl FnMut(u32, Own, bool, Potentials),
 ) -> Potentials {
     let children = arena.children(slot);
+    // Each sibling list borrows the tail until it has emitted its answers.
+    let start = records.len();
+    records.reserve(children.len());
     let beside = beside_exclusion(arena, slot);
-    let records: Vec<(Own, Potentials)> = children
-        .iter()
-        .map(|&c| {
-            let pot = match known(arena.local_id(c)) {
-                Some(pot) => pot,
-                None => walk_reusing(arena, c, out, known),
-            };
-            (own_beside(arena, c, beside), pot)
-        })
-        .collect();
-    let isolated = decide(&records);
-    let mut list = Vec::with_capacity(children.len());
-    for ((&c, &(own, pot)), iso) in children.iter().zip(&records).zip(isolated) {
-        out.push((
-            arena.local_id(c),
-            Placed {
-                isolated: iso,
-                rank: rank(&own, iso),
-                policy: own.policy,
-            },
-            pot,
-        ));
-        list.push(Child {
-            own,
-            isolated: iso,
-            potentials: pot,
-        });
+    for &c in children {
+        let pot = known(arena.local_id(c)).unwrap_or_else(|| walk(arena, c, records, known, emit));
+        records.push((own_beside(arena, c, beside), pot));
     }
-    potentials(&list)
-}
-
-/// Decides `slot`'s children, records them, and returns `slot`'s potentials.
-fn walk(arena: &NodeArena, slot: u32, out: &mut Vec<(ViewId, Placed)>) -> Potentials {
-    let children = arena.children(slot);
-    let beside = beside_exclusion(arena, slot);
-    let records: Vec<(Own, Potentials)> = children
-        .iter()
-        .map(|&c| (own_beside(arena, c, beside), walk(arena, c, out)))
-        .collect();
-    let isolated = decide(&records);
-    let mut list = Vec::with_capacity(children.len());
-    for ((&c, &(own, pot)), iso) in children.iter().zip(&records).zip(isolated) {
-        out.push((
-            arena.local_id(c),
-            Placed {
-                isolated: iso,
-                rank: rank(&own, iso),
-                policy: own.policy,
-            },
-        ));
-        list.push(Child {
+    let siblings = &records[start..];
+    let mut out = Potentials::default();
+    for ((&c, &(own, potentials)), isolated) in
+        children.iter().zip(siblings).zip(decisions(siblings))
+    {
+        emit(c, own, isolated, potentials);
+        let part = contribution(&Child {
             own,
-            isolated: iso,
-            potentials: pot,
+            isolated,
+            potentials,
         });
+        out.z |= part.z;
+        out.level0 |= part.level0;
     }
-    potentials(&list)
+    records.truncate(start);
+    out
 }
 
 /// Whether `child` under `parent` has a non-negative paint rank (i.e. does not paint behind
@@ -697,6 +656,12 @@ mod tests {
         assert!(
             full.iter().any(|(_, p)| p.rank != 0 && p.rank != 1),
             "a z-index is ranked"
+        );
+        // Descendants precede the sibling list even when a previous sibling
+        // has descendants of its own.
+        assert_eq!(
+            full.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [4, 3, 5, 7, 8, 2, 6, 9, 1]
         );
         let fresh = kernel.paint_order_reusing(&mut |_| None);
         assert_eq!(
