@@ -151,7 +151,8 @@ export async function search(width, height, { maxDimension, maxBytes, quality: c
     return size <= MAX_BYTES ? { value, width: w, height: h } : null;
   }
   const said = ceiling !== undefined, end = top(ceiling);
-  let dimension = maxDimension, lo = 0, hi = end, shrinks = 0, best = null, fresh = said;
+  let dimension = Math.min(maxDimension, Math.max(width, height));
+  let lo = 0, hi = end, shrinks = 0, best = null, fresh = said;
   // Until a quality fits and the bisection closes on it. Unsaid, `lo` is 0
   // only while `hi` is at least 14, so this is Bluesky's `hi - lo > 1`.
   while (lo === 0 || hi - lo > 1) {
@@ -179,7 +180,7 @@ export async function search(width, height, { maxDimension, maxBytes, quality: c
  * four of them; without `maxBytes`, the fitted size alone (A1.12). A PNG
  * has no quality. `encode(w, h)` resolves `{size, value}`. */
 export async function searchLossless(width, height, { maxDimension, maxBytes }, encode) {
-  let dimension = maxDimension;
+  let dimension = Math.min(maxDimension, Math.max(width, height));
   for (let shrinks = 0; shrinks <= MAX_SHRINKS; shrinks++) {
     const [w, h] = contain(width, height, dimension);
     const { size, value } = await encode(w, h);

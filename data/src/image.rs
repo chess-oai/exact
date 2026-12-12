@@ -191,7 +191,7 @@ where
         (None, None) => return Err(failure("invalid", "needs maxBytes, quality or both")),
     };
     let top = top(limits.quality);
-    let mut dimension = limits.max_dimension;
+    let mut dimension = limits.max_dimension.min(width.max(height));
     let (mut lo, mut hi) = (0u32, top);
     let mut shrinks = 0;
     let mut best = None;
@@ -248,7 +248,7 @@ pub fn search_lossless<E>(
 where
     E: FnMut(u32, u32) -> Result<Vec<u8>, String>,
 {
-    let mut dimension = limits.max_dimension;
+    let mut dimension = limits.max_dimension.min(width.max(height));
     for _ in 0..=MAX_SHRINKS {
         let (w, h) = contain(width, height, dimension);
         let bytes = encode(w, h)?;
