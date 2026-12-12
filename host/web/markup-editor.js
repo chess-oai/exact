@@ -99,23 +99,14 @@ function describe(v, at, line, atoms = []) {
   if (deco) cls.push(['', 'md-bullet', 'md-number', 'md-task', 'md-rule'][deco]);
   if (deco === 2) attrs.push(['data-num', line.slice(da, db)]);
   if (deco === 3) attrs.push(['data-done', String(da)]);
-  let empty = true;
+  let empty = true, next = 0;
   for (let k = 0, o = at + 10; k < count; k++, o += 3) {
-    const style = v[o + 2], hidden = style & 128, atom = atoms.find(a => a.at === v[o]);
+    const style = v[o + 2], hidden = style & 128, atom = atoms[next]?.at === v[o] ? atoms[next++] : undefined;
     if (!hidden || atom) empty = false;
     segs.push([line.slice(v[o], v[o + 1]), hidden ? 'md-hide' : STYLES.filter(([bit]) => style & bit).map(([, c]) => c).join(' '), atom]);
   }
   // A line that ends with an atom keeps a break after it, where a caret can stand.
   return { cls: cls.join(' '), attrs, segs, empty: empty || segs.at(-1)?.[2] !== undefined };
-}
-/** A line's atoms from its `mde_view` record: where each starts in the line, its face, and its kind's look (`looks`). */
-function lineAtoms(v, at, faces, looks) {
-  const count = v[at + 9], o = at + 10 + count * 3, n = v[o], out = [];
-  for (let k = 0; k < n; k++) {
-    const [s, e, , style] = v.subarray(o + 1 + k * 4, o + 5 + k * 4), face = faces.shift() ?? {}, look = looks(face.kind);
-    out.push({ ...face, at: s, len: e - s, style, look, key: JSON.stringify([face, style, look]) });
-  }
-  return out;
 }
 /** An island: the atom's pill, in the formats around it, contributing no source. */
 function island(a) {
@@ -353,11 +344,15 @@ function installMarkupEditor(textarea, host) {
       records = []; lines = []; el.replaceChildren();
     }
     const n = wasm.mde_view(h), v = new Uint32Array(wasm.memory.buffer, wasm.mde_out(), n).slice();
-    const next = [], found = [], faces = atomFaces();
+    const next = [], found = [], faces = atomFaces().values();
     starts = [];
     for (let i = 0, at = 1; i < v[0]; i++) {
       const line = source.slice(v[at], v[at + 1]), segments = at + 10 + v[at + 9] * 3, end = segments + 1 + v[segments] * 4;
-      const atoms = v[segments] ? lineAtoms(v, at, faces, look) : [];
+      const atoms = [];
+      for (let p = segments + 1; p < end; p += 4) {
+        const face = faces.next().value ?? {}, paint = look(face.kind), style = v[p + 3];
+        atoms.push({ ...face, at: v[p], style, look: paint, key: JSON.stringify([face, style, paint]) });
+      }
       next.push({ line, view: v.subarray(at + 2, end), atoms: atoms.map(a => a.key).join('\n') });
       found.push([at, line, atoms]); starts.push(v[at]); at = end;
     }

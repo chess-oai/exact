@@ -263,6 +263,7 @@ for (const engine of engines) {
     await editor(engine, `${long} [B](cite:2)[C](cite:3) x`, async (page, field) => {
       const [boxes, lineWidth] = await field.evaluate(el => [[...el.querySelectorAll('.exact-atom')].map(b => [b.scrollWidth > b.clientWidth, b.getBoundingClientRect().width]), el.firstChild.clientWidth]);
       expect(boxes.length).toBe(3);
+      expect(await field.evaluate(el => el.exactMarkup.atoms().map(a => a.source))).toEqual([long, '[B](cite:2)', '[C](cite:3)']);
       expect(boxes[0][0]).toBe(true);
       expect(boxes[0][1]).toBeLessThanOrEqual(lineWidth + 0.5);
       await field.focus();
