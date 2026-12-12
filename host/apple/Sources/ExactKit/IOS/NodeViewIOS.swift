@@ -661,6 +661,7 @@ package final class NodeView: UIView, UITextViewDelegate, UITextFieldDelegate, U
         if let previousHeight = heightHold { heightHold = nil; DispatchQueue.main.async { previousHeight.cancel() } }
         if swipeHold != nil || swipeHandoffTarget != nil { cancelSwipeAndHandoff() }
         if let prior = panSwipeHold { panSwipeHold = nil; panSwipeTarget = nil; panSwipeArmed = false; DispatchQueue.main.async { prior.cancel() } }
+        extras?.textAX = nil
         presenter?.forgetParagraph(self)
         if let p = presenter, !p.oneAxisClips.isEmpty { p.oneAxisClips.remove(ObjectIdentifier(self)) }
         cancelSurfaceControls()

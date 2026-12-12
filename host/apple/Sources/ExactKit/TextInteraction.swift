@@ -234,16 +234,33 @@ extension NodeView {
         }
         return children.isEmpty && key == nil ? nil : children
         #else
-        let children: [Any] = inlineElements() + readerAtomElements()
-        guard !children.isEmpty else { return nil }
-        let paragraph = ParagraphAccessibility(owner: self)
-        paragraph.accessibilityLabel = props["accessibilityLabel"] ?? spokenParagraphText
-        paragraph.accessibilityValue = spokenValue
-        let lang = paragraphLanguage
-        paragraph.accessibilityLanguage = lang.isEmpty ? nil : lang
-        paragraph.accessibilityTraits = headingLevel != nil ? [.staticText, .header] : .staticText
+        let runs = interactiveRuns, atoms = readerAtomElements()
+        guard !runs.isEmpty || !atoms.isEmpty else { extras?.textAX = nil; return nil }
+        // Keep the stops VoiceOver follows across repeated queries and reflow.
+        let kept = extras?.textAX, lang = paragraphLanguage
+        let language = lang.isEmpty ? nil : lang
+        let label = props["accessibilityLabel"] ?? spokenParagraphText, value = spokenValue
+        let traits: UIAccessibilityTraits = headingLevel != nil ? [.staticText, .header] : .staticText
+        let paragraph: ParagraphAccessibility
+        if let old = kept?.paragraph, old.accessibilityLabel == label, old.accessibilityValue == value,
+           old.accessibilityLanguage == language, old.accessibilityTraits == traits { paragraph = old }
+        else {
+            paragraph = ParagraphAccessibility(owner: self)
+            paragraph.accessibilityLabel = label; paragraph.accessibilityValue = value
+            paragraph.accessibilityLanguage = language; paragraph.accessibilityTraits = traits
+        }
         paragraph.accessibilityFrameInContainerSpace = contentBox()
-        return [paragraph] + children
+        let text = paragraphText as NSString
+        var links: [UInt32: InlineAccessibility] = [:], children: [Any] = [paragraph]
+        for run in runs {
+            let key = InlineAccessibility.Key(owner: self, run: run, text: text, language: language)
+            let link: InlineAccessibility
+            if let old = kept?.links[run.id], old.key == key { link = old }
+            else { link = InlineAccessibility(owner: self, id: run.id, key: key) }
+            links[run.id] = link; children.append(link)
+        }
+        more.textAX = (paragraph, links)
+        return children + atoms
         #endif
     }
     /// The runs that are elements of their own: shown, pressing or named, and not taken out by
@@ -260,13 +277,13 @@ extension NodeView {
         return false
         #endif
     }
+    #if os(macOS)
     private func inlineElements() -> [InlineAccessibility] {
         let interactive = interactiveRuns
         guard !interactive.isEmpty else { return [] }
         let text = paragraphText as NSString
         return interactive.map { InlineAccessibility(owner: self, run: $0, text: text) }
     }
-    #if os(macOS)
     /// What a paragraph's kept elements were made from besides its runs: nil
     /// unless its role is a group, then its text when it has no runs.
     private var inlineAccessibilityKey: String? {
@@ -393,19 +410,28 @@ private final class InlineAccessibility: NSAccessibilityElement, InspectionOwned
     }
 }
 #else
-private final class InlineAccessibility: UIAccessibilityElement, InspectionOwned {
+final class InlineAccessibility: UIAccessibilityElement, InspectionOwned {
+    struct Key: Equatable {
+        let name: String, language: String?, identifier: String?, href: String?, target: String?
+        let traits: UIAccessibilityTraits, press: Bool
+        init(owner: NodeView, run: InlineText, text: NSString, language: String?) {
+            name = owner.inlineName(run, text: text); self.language = language
+            identifier = run.props["testId"]; href = run.props["href"]; target = run.props["target"]
+            press = run.handlers.contains("press")
+            var flags: UIAccessibilityTraits = !(href ?? "").isEmpty || run.props["accessibilityRole"] == "link" ? .link : run.props["accessibilityRole"] == "button" ? .button : .staticText
+            if owner.presenter?.inlineAriaUnavailable(run.id) == true { flags.insert(.notEnabled) }
+            traits = flags
+        }
+    }
     @NodeRef var owner: NodeView?
     package let id: UInt32
-    var inspectionViewId: UInt32? { id } // the run's own view (LLP 1080.002 D5)
-    init(owner: NodeView, run: InlineText, text: NSString) {
-        _owner = NodeRef(wrappedValue: owner); id = run.id
+    let key: Key
+    var inspectionViewId: UInt32? { id }
+    init(owner: NodeView, id: UInt32, key: Key) {
+        _owner = NodeRef(wrappedValue: owner); self.id = id; self.key = key
         super.init(accessibilityContainer: owner)
-        accessibilityIdentifier = run.props["testId"]
-        let lang = owner.paragraphLanguage
-        accessibilityLanguage = lang.isEmpty ? nil : lang
-        accessibilityLabel = owner.inlineName(run, text: text)
-        accessibilityTraits = !(run.props["href"] ?? "").isEmpty || run.props["accessibilityRole"] == "link" ? .link : run.props["accessibilityRole"] == "button" ? .button : .staticText
-        if owner.presenter?.inlineAriaUnavailable(id) == true { accessibilityTraits.insert(.notEnabled) }
+        accessibilityIdentifier = key.identifier; accessibilityLanguage = key.language
+        accessibilityLabel = key.name; accessibilityTraits = key.traits
     }
     override var accessibilityLabel: String? {
         get {
@@ -427,7 +453,13 @@ private final class InlineAccessibility: UIAccessibilityElement, InspectionOwned
         get { owner?.appendingActions(to: super.accessibilityCustomActions, from: id, offeredBy: self) }
         set { super.accessibilityCustomActions = newValue }
     }
-    override func accessibilityActivate() -> Bool { ExactSession.personAct(at: owner) { owner?.activateInline(id) ?? false } }
+    override func accessibilityActivate() -> Bool {
+        guard let owner else { return false }
+        // The client may still hold this element after a run was removed or retargeted.
+        _ = owner.textAccessibilityChildren()
+        guard owner.extras?.textAX?.links[id] === self else { return false }
+        return ExactSession.personAct(at: owner) { owner.activateInline(id) }
+    }
     #if os(iOS)
     /// A draggable node's drag around its paragraph (D9)
     override var accessibilityDragSourceDescriptors: [UIAccessibilityLocationDescriptor]? {

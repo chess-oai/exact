@@ -692,6 +692,7 @@ extension NodeView {
         extras?.reportingIndirectPinch?.resetForRecycle()
         if let scroll = scrollView { PinchLift.clear(for: scroll) }
         #endif
+        extras?.textAX = nil
         if isParagraph { presenter?.forgetParagraph(self) }
         cancelSurfaceControls()
         if isParagraph || cachedTextLayout != nil || textRaster != nil { invalidateText() }

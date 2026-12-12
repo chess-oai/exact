@@ -59,6 +59,68 @@ final class InlineFrameIOSTests: XCTestCase {
         XCTAssertEqual(contexts, [2])
     }
 
+    func testAccessibilityChildrenSurviveReflowButNotRetargeting() throws {
+        let session = ExactApp.shared.makeSession(label: "inline-ax"), p = session.presenter
+        defer { session.destroy() }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 480, height: 300))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        p.apply(wireBatch([["op": "create", "id": 1, "kind": "text", "style": ["font_size": 16]], ["op": "roots", "ids": [1]]]))
+        let node = try XCTUnwrap(p.views[1])
+        var style = InlineStyle()
+        try style.set("font_size", .number(16))
+        func resize(_ width: Int) {
+            p.apply(wireBatch([["op": "frame", "id": 1, "x": 17, "y": 22, "w": width, "h": 200]]))
+            window.layoutIfNeeded()
+        }
+        func install(_ label: String, _ href: String) {
+            p.applyParagraph(1, [
+                InlineText(id: 2, parent: 1, props: ["text": "Read the earlier fix in pull request twelve", "accessibilityLabel": label, "href": href], style: style, handlers: [], paints: true),
+                InlineText(id: 3, parent: 1, props: ["text": " Next", "href": "/next"], style: style, handlers: [], paints: true),
+            ])
+        }
+        func children() throws -> (UIAccessibilityElement, UIAccessibilityElement, UIAccessibilityElement) {
+            let elements = try XCTUnwrap(node.accessibilityElements as? [UIAccessibilityElement])
+            XCTAssertEqual(elements.count, 3)
+            return (try XCTUnwrap(elements.first), try XCTUnwrap(elements.dropFirst().first), try XCTUnwrap(elements.dropFirst(2).first))
+        }
+        func fragments(_ id: UInt32, element: UIAccessibilityElement) throws -> [CGRect] {
+            let rects = node.inlineRects(try XCTUnwrap(p.inlineText(id)))
+            XCTAssertFalse(rects.isEmpty)
+            let box = rects.reduce(CGRect.null) { $0.union($1) }
+            XCTAssertEqual(element.accessibilityFrame, UIAccessibility.convertToScreenCoordinates(box, in: node))
+            return rects
+        }
+
+        resize(440); install("Earlier fix", "/old")
+        let (para, link, next) = try children()
+        XCTAssertEqual(try fragments(2, element: link).count, 1)
+        let wide = link.accessibilityFrame
+        resize(110)
+        // Read the very same objects before asking UIKit for the children again.
+        XCTAssertGreaterThan(try fragments(2, element: link).count, 1)
+        _ = try fragments(3, element: next)
+        XCTAssertGreaterThan(link.accessibilityFrame.height, wide.height)
+        XCTAssertNotEqual(link.accessibilityFrame, next.accessibilityFrame)
+        install("Earlier fix", "/old")
+        let (p2, l2, n2) = try children()
+        XCTAssertTrue(p2 === para && l2 === link && n2 === next)
+        install("Earlier fix", "/new")
+        XCTAssertFalse(link.accessibilityActivate(), "a stale element must not open the new href")
+        let (p3, retargeted, n3) = try children()
+        XCTAssertTrue(p3 === para && n3 === next); XCTAssertFalse(retargeted === link)
+        install("New name", "/new")
+        let (_, renamed, n4) = try children()
+        XCTAssertFalse(renamed === retargeted); XCTAssertEqual(renamed.accessibilityLabel, "New name")
+        XCTAssertTrue(n4 === next)
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["accessibilityLabel": "Section"]]]))
+        let (renamedPara, l5, n5) = try children()
+        XCTAssertFalse(renamedPara === para); XCTAssertEqual(renamedPara.accessibilityLabel, "Section")
+        XCTAssertTrue(l5 === renamed && n5 === next)
+    }
+
     func testLayoutListsTheWrappedRunUnionAfterScroll() throws {
         let session = ExactApp.shared.makeSession(label: "inline-frame-ios")
         defer { session.destroy() }

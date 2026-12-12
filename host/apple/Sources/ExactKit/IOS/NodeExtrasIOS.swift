@@ -135,6 +135,7 @@ final class NodePaintExtras {
 }
 
 final class NodeExtras {
+    var textAX: (paragraph: ParagraphAccessibility, links: [UInt32: InlineAccessibility])?
     var storedAccessibilityTraits: UIAccessibilityTraits = []
     /// The scroll view that scrolls its overflow other than its own: the page's, a route's page or a dialog's sheet
     /// (`KeyboardDrag.bind`).
