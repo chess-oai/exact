@@ -8,7 +8,7 @@
 // by the first `app:/` source an `image` or `video` shows (D7): `appURL`,
 // or a GPU surface reads (LLP 1133.039 D11): `appFile`,
 // and by a `share` with `files=` (LLP 1125 D12): `share`.
-const picked = new Map(); // app:/tmp/picked/… → File
+const picked = new Map(); // Files kept only when the store or picked directory is unavailable.
 const urls = new Map(); // app:/… → [its object URL, the version it was made from], for `image`/`video` (D7)
 const urlReaders = new Map(); // app:/… → Set<(url: string) => void>, for mounted readers when a URL is replaced or retired
 let opened; // the app's file store, or null when it has none (a drive without --storage)
@@ -38,12 +38,10 @@ function fileStore(appId) {
 }
 
 export async function appFile(path, appId) {
-  const file = picked.get(path);
-  // Opening the app's store can succeed while preparing the picked directory fails.
-  const store = await (file ? emptied : fileStore(appId));
-  if (store) return store.blob(path, typeFor(path));
-  if (file) return { blob: file, version: file };
-  throw new Error('this page has no app files');
+  if (picked.has(path)) return { ...picked.get(path) };
+  const store = await fileStore(appId);
+  if (!store) throw new Error('this page has no app files');
+  return store.blob(path, typeFor(path));
 }
 
 const urlPending = new Map();
@@ -252,8 +250,8 @@ globalThis.exact.picker = function install(host) {
     const s = await pickStore(), lines = [];
     for (const file of files) {
       const path = await host.pickedPath(file.name);
-      picked.set(path, file);
       if (s) await s.putBlob(path, file);
+      else picked.set(path, { blob: file, version: file });
       const { width, height, duration } = await describe(file);
       lines.push([path, clean(file.name), clean(file.type || typeFor(file.name)), file.size, width, height, duration].join('\t'));
     }

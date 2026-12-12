@@ -11,7 +11,8 @@ for (const storage of ['available', 'absent', 'refused', 'unprepared']) {
     : `picked files remain viewable when app storage is ${storage}`, async () => {
     const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
       const path = new URL(request.url).pathname;
-      if (path.endsWith('.js')) return new Response(readFileSync(resolve(import.meta.dirname, path.slice(1))),
+      const probe = path === '/picker-glue.js' ? '\nexport { picked };' : '';
+      if (path.endsWith('.js')) return new Response(readFileSync(resolve(import.meta.dirname, path.slice(1)), 'utf8') + probe,
         { headers: { 'content-type': 'text/javascript' } });
       return new Response('<!doctype html><input type="file">', { headers: { 'content-type': 'text/html' } });
     } });
@@ -44,7 +45,7 @@ for (const storage of ['available', 'absent', 'refused', 'unprepared']) {
         };
         const appId = 'picker-url-test', path = 'app:/tmp/picked/notes.txt';
         globalThis.exact = {compat:{inputs:{app:appId}}};
-        await import('/picker-glue.js');
+        const { picked } = await import('/picker-glue.js');
         const {assetDelivery} = await import('/gpu-assets.js');
         const sent = [];
         const picker = exact.picker({ appId, pickedPath: name => `app:/tmp/picked/${name}`,
@@ -90,7 +91,7 @@ for (const storage of ['available', 'absent', 'refused', 'unprepared']) {
         };
         const original = await picker.appURL(path);
         const result = {
-          sent,
+          sent, fallback: picked.has(path),
           original: original ? await (await fetch(original)).text() : '',
           cached: await picker.appURL(path) === original,
           missing: await picker.appURL('app:/tmp/picked/missing.txt'),
@@ -137,7 +138,7 @@ for (const storage of ['available', 'absent', 'refused', 'unprepared']) {
       const retired = { held: true, revoked: true };
       expect(result).toEqual({
         sent: [[7, 26, 'app:/tmp/picked/notes.txt\tnotes.txt\ttext/plain\t8\t\t\t']],
-        original: 'original', cached: true, missing: '',
+        original: 'original', cached: true, missing: '', fallback: storage !== 'available',
         readers: { direct: 'original', page: 'original', shared: 'original', gpu: 'original', share: 'share: shared' },
         ...(storage === 'unprepared' ? { directoryRefused: true, otherFile: 'stored' } : {}),
         ...(storage === 'available' ? { sameMetadata: true, stored: 'replaced', updated: 'replaced', cachedUpdate: true,
