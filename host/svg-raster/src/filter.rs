@@ -184,7 +184,7 @@ fn last_uses(primitives: &[Primitive]) -> Vec<Option<usize>> {
 /// matching the liveness release order in [`run`].
 pub fn peak_working_images(filter: &Filter) -> usize {
     let last_use = last_uses(&filter.primitives);
-    let mut peak = 1usize; // `source`
+    let mut peak = 0;
     for (i, p) in filter.primitives.iter().enumerate() {
         let live_results = (0..i)
             .filter(|&j| last_use[j].is_some_and(|end| end >= i))
@@ -202,7 +202,7 @@ pub fn peak_working_images(filter: &Filter) -> usize {
             | Op::Flood(_)
             | Op::Turbulence(..) => 1,
         };
-        peak = peak.max(1 + live_results + scratch);
+        peak = peak.max(live_results + scratch);
     }
     peak
 }
@@ -221,15 +221,13 @@ pub fn run(filter: &Filter, pixels: &mut [u8], w: usize, h: usize, space: Space)
     if pixels.len() != w * h * 4 {
         return;
     }
-    let mut source = Img::clear(w, h, false);
-    for (d, s) in source.px.iter_mut().zip(pixels.iter()) {
-        *d = *s as f32 / 255.0;
-    }
+    // Keep the original RGBA8 pixels until the last primitive has read them.
+    // Each input expands directly into its own working image.
     let last_use = last_uses(&filter.primitives);
     let mut results: Vec<(Option<Img>, Rect)> = Vec::with_capacity(filter.primitives.len());
     for (i, p) in filter.primitives.iter().enumerate() {
         let rect = subregion(p, space, w, h);
-        let mut out = primitive(p, &source, &results, rect, space);
+        let mut out = primitive(p, pixels, w, h, &results, rect, space);
         out.keep(rect);
         for (j, (slot, _)) in results.iter_mut().enumerate() {
             if last_use[j].is_none_or(|end| end <= i) {
@@ -239,7 +237,6 @@ pub fn run(filter: &Filter, pixels: &mut [u8], w: usize, h: usize, space: Space)
         let keep = i + 1 == filter.primitives.len() || last_use[i].is_some();
         results.push((keep.then_some(out), rect));
     }
-    drop(source);
     let last = results.pop().and_then(|(img, _)| img);
     drop(results);
     let last = last.map(|img| img.into_space(false));
@@ -263,40 +260,39 @@ fn subregion(p: &Primitive, s: Space, w: usize, h: usize) -> Rect {
     )
 }
 
-fn input(i: Input, source: &Img, results: &[(Option<Img>, Rect)], linear: bool) -> Img {
-    match i {
-        Input::SourceGraphic => source.to_space(linear),
-        Input::SourceAlpha => {
-            let mut a = Img::clear(source.w, source.h, linear);
-            for (d, s) in
-                a.px.as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(source.px.as_chunks::<4>().0)
-            {
-                d[3] = s[3];
-            }
-            a
-        }
-        Input::Result(n) => match results.get(n as usize) {
-            Some((Some(img), _)) => img.to_space(linear),
-            _ => Img::clear(source.w, source.h, linear),
-        },
-        Input::None => Img::clear(source.w, source.h, linear),
-    }
-}
-
 fn primitive(
     p: &Primitive,
-    source: &Img,
+    pixels: &[u8],
+    w: usize,
+    h: usize,
     results: &[(Option<Img>, Rect)],
     rect: Rect,
     s: Space,
 ) -> Img {
     let lin = p.linear;
-    let a = || input(p.inputs[0], source, results, lin);
-    let b = || input(p.inputs[1], source, results, lin);
-    let (w, h) = (source.w, source.h);
+    let input = |i| match i {
+        Input::SourceGraphic => {
+            let mut img = Img::clear(w, h, false);
+            for (d, &s) in img.px.iter_mut().zip(pixels) {
+                *d = f32::from(s) / 255.;
+            }
+            img.into_space(lin)
+        }
+        Input::SourceAlpha => {
+            let mut img = Img::clear(w, h, lin);
+            for (d, &s) in img.px.iter_mut().zip(pixels).skip(3).step_by(4) {
+                *d = f32::from(s) / 255.;
+            }
+            img
+        }
+        Input::Result(n) => match results.get(n as usize) {
+            Some((Some(img), _)) => img.to_space(lin),
+            _ => Img::clear(w, h, lin),
+        },
+        Input::None => Img::clear(w, h, lin),
+    };
+    let a = || input(p.inputs[0]);
+    let b = || input(p.inputs[1]);
     match &p.op {
         Op::Blur(sx, sy) => blur(a(), sx * s.scale.0, sy * s.scale.1),
         Op::Offset(dx, dy) => offset(&a(), dx * s.scale.0, dy * s.scale.1),
@@ -305,12 +301,7 @@ fn primitive(
         Op::Merge(inputs) => {
             let mut out = Img::clear(w, h, lin);
             for i in inputs {
-                out = composite(
-                    &input(*i, source, results, lin),
-                    &out,
-                    CompositeOp::Over,
-                    [0.0; 4],
-                );
+                out = composite(&input(*i), &out, CompositeOp::Over, [0.0; 4]);
             }
             out
         }
@@ -1067,6 +1058,14 @@ mod tests {
 
     #[test]
     fn peak_working_images_bounds_live_allocations_for_every_op_and_chain() {
+        let mut alpha = one(Op::Offset(0., 0.), true);
+        alpha.primitives[0].inputs[0] = Input::SourceAlpha;
+        let mut px = [16, 32, 48, 64, 0, 1, 2, 3];
+        track::reset();
+        run(&alpha, &mut px, 2, 1, SPACE);
+        assert_eq!(px, [0, 0, 0, 64, 0, 0, 0, 3]);
+        assert_eq!(track::peak(), 2);
+
         let single_ops = vec![
             Op::Blur(2.0, 1.0),
             Op::Blur(f32::NAN, 1.0),
@@ -1139,7 +1138,7 @@ mod tests {
                 })
                 .collect(),
         };
-        assert_eq!(peak_working_images(&sequential), 3);
+        assert_eq!(peak_working_images(&sequential), 2);
         track::reset();
         let mut px = square();
         run(&sequential, &mut px, 20, 20, SPACE);
@@ -1186,7 +1185,7 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(peak_working_images(&fan_in), 8);
+        assert_eq!(peak_working_images(&fan_in), 7);
         track::reset();
         let mut px = square();
         run(&fan_in, &mut px, 20, 20, SPACE);
