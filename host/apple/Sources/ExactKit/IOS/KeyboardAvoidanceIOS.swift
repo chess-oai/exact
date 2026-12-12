@@ -259,7 +259,7 @@ extension Presenter {
         let visibleRight = baseBounds.maxX - basePort.right
         let visibleTop = baseBounds.minY + basePort.top
         let baseBottom = baseBounds.maxY - basePort.bottom
-        let borderBottom = owner.devicePixels(owner.number("border_width_bottom", owner.number("border_width")))
+        let borderBottom = owner.portBorder.bottom
         let keyboardShown = keyboardShownForEditor
         let raisedBottom: CGFloat
         if keyboardShown {

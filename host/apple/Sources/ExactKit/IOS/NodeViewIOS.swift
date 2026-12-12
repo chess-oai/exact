@@ -983,6 +983,8 @@ package final class NodeView: UIView, UITextViewDelegate, UITextFieldDelegate, U
                     guard holder !== self, holder === child || holder.isDescendant(of: child) else { return nil }
                     let chain = sequence(first: holder, next: { $0 === child ? nil : $0.superview })
                     guard !chain.contains(where: { $0.isHidden || !$0.isUserInteractionEnabled }) else { return nil }
+                    // A scroller's children only inside its padding edge, as its own walk admits them
+                    if let sv = child as? ScrollView, !sv.reachesContent(at: self.convert(point, to: sv)) { return nil }
                     return NodeView.hitChildren(in: holder, at: self.convert(point, to: holder), with: event, visit: {
                         ($0 as? NodeView)?.hitTest(self.convert(point, to: $0), with: event)
                     })
@@ -1241,7 +1243,7 @@ package final class NodeView: UIView, UITextViewDelegate, UITextFieldDelegate, U
         if extras?.scrollportHolder != nil { ScrollportBars.raise(in: self) }
         if scrolls && scroll == nil && !scrollWaits && !groupedOwner {
             if reach != .zero { setReach(.zero) } // the box's own reach, or a native list's, goes as the scroll view comes
-            let sv = ScrollView(frame: laidOutBox)
+            let sv = ScrollView(frame: scrollFrame)
             sv.holdChildren()
             sv.backgroundColor = .clear
             sv.contentInsetAdjustmentBehavior = .never

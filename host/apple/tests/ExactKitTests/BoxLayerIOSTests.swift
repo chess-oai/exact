@@ -910,8 +910,9 @@ final class BoxLayerIOSTests: XCTestCase {
 
     /// A scroller's children are its scroll view's, so its radius reaches them as the scroll view's corner
     /// (expo/exact#1442): one radius over the corners that have one, on Apple's continuous curve where the style
-    /// asks, following the style, the box's size and a reach past the box. Under a border the clip is the padding
-    /// edge's, a mask that stays over the box as the scroll view scrolls and comes back after a layout transition.
+    /// asks, following the style, the box's size and a reach past the box. Under a border the scroll view sits at the
+    /// padding box (expo/exact#1947) and clips with its bounds and the padding edge's radius, again after a layout
+    /// transition; an edge its layer can't say is a mask that stays over the box as the scroll view scrolls.
     /// A zoomed scroller keeps its zoom. Corners that differ leave the scroll view square, and so does a box whose
     /// own layer clips.
     func testAScrollersRadiusClipsItsContent() throws {
@@ -971,9 +972,9 @@ final class BoxLayerIOSTests: XCTestCase {
             scroll.contentOffset.y = offset
             at = try shot()
             XCTAssertEqual(scroll.contentOffset.y, offset)
-            XCTAssertEqual(scroll.layer.mask?.position, scroll.bounds.origin, "the mask is over the box, scrolled by \(offset)")
-            XCTAssertNil(scroll.layer.mask?.animationKeys(), "and is there at once")
-            XCTAssertEqual(scroll.layer.cornerRadius, 0, "no radius of a layer the size of the border box is the padding edge")
+            XCTAssertEqual(scroll.frame, CGRect(x: 8, y: 8, width: 104, height: 104), "the scroll view is at the padding box")
+            XCTAssertNil(scroll.layer.mask, "no mask moves with it, scrolled by \(offset)")
+            XCTAssertEqual(scroll.layer.cornerRadius, 16, "the padding edge's radius")
             XCTAssertEqual(at(60, 60), red)
             XCTAssertEqual(at(14, 14), red, "the child reaches the padding edge's curve, scrolled by \(offset)")
             borderOverGround(at(10, 10), "and stops there, so a translucent border shows the ground in its corner, scrolled by \(offset)")
@@ -981,9 +982,8 @@ final class BoxLayerIOSTests: XCTestCase {
             XCTAssertEqual(at(3, 3), clear)
         }
         scroll.contentOffset.y = 0
-        let edge = try XCTUnwrap(scroll.layer.mask)
         node.layoutResize = CGSize(width: 0, height: 20); node.applyTransform(); node.applySurface()
-        XCTAssertFalse(scroll.layer.mask === edge, "a layout transition's surface masks the scroll view at its own size")
+        XCTAssertNotNil(scroll.layer.mask, "a layout transition's surface masks the scroll view at its own size")
         for offset: CGFloat in [0, 40] {
             scroll.contentOffset.y = offset
             scroll.layoutIfNeeded()
@@ -1000,13 +1000,16 @@ final class BoxLayerIOSTests: XCTestCase {
         scroll.contentOffset.y = 0
         scroll.layoutIfNeeded()
         node.layoutResize = .zero; node.applyTransform(); node.applySurface()
-        XCTAssertTrue(scroll.layer.mask === edge, "and the padding edge is back when it ends")
+        XCTAssertNil(scroll.layer.mask, "and its bounds and radius clip again when it ends")
+        XCTAssertEqual(scroll.layer.cornerRadius, 16)
+        XCTAssertTrue(scroll.clipsToBounds)
         borderOverGround(try shot()(10, 10), "after a layout transition")
 
-        // Removing border-radius while keeping a border keeps the rectangular padding-edge mask.
+        // Removing border-radius while keeping a border: the scroll view's bounds are the square padding edge.
         p.apply(wireBatch([look(["border_width": 8.0, "border_color_top": [0, 255, 0, 128]])]))
         at = try shot()
-        XCTAssertNotNil(scroll.layer.mask, "a square bordered scroller still clips to its padding edge")
+        XCTAssertNil(scroll.layer.mask, "a square bordered scroller clips with its bounds")
+        XCTAssertEqual(scroll.layer.cornerRadius, 0)
         borderOverGround(at(4, 60), "translucent border keeps showing ground after radius removal")
         XCTAssertEqual(at(10, 60), red, "child shows inside square padding edge")
         XCTAssertTrue(node.hitTest(CGPoint(x: 4, y: 60), with: nil) === scroll, "under square border is scroll view's")
@@ -1040,8 +1043,9 @@ final class BoxLayerIOSTests: XCTestCase {
         // One hidden axis (`clipsItself`) with a border still clips scrolled content to its padding edge.
         p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 8.0, "border_color_top": [0, 255, 0, 128]], x: "hidden")]))
         at = try shot()
-        XCTAssertTrue(node.clipsToBounds)
-        XCTAssertNotNil(scroll.layer.mask, "self-clipping border box still clips scrolled content to its padding edge")
+        XCTAssertFalse(node.clipsToBounds, "its scroll view at the padding box is its one clip")
+        XCTAssertEqual(scroll.frame, CGRect(x: 8, y: 8, width: 104, height: 104), "self-clipping border box still clips scrolled content to its padding edge")
+        XCTAssertNil(scroll.layer.mask)
         borderOverGround(at(4, 60), "hidden/auto border keeps child out from under border")
         XCTAssertTrue(node.hitTest(CGPoint(x: 4, y: 60), with: nil) === scroll)
         XCTAssertEqual(scroll.zoomScale, 1, "a scroller that scrolls one axis has no zoom")
@@ -1129,10 +1133,10 @@ final class BoxLayerIOSTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(node.scroll).layer.mask)
     }
 
-    /// The padding edge's mask cuts UIKit's scroll indicators too, which lie at the scroll view's edge, over the
-    /// border (expo/exact#1442). They keep inside the edge by the border's widths, on both axes, over whatever
-    /// insets they had, and go back when the border goes; D14's writer, which writes the insets whole, adds the
-    /// widths. So under a transparent border each indicator's ink shows, inside the padding edge.
+    /// UIKit's scroll indicators lie at the scroll view's edge (expo/exact#1442). A bordered scroller's scroll view
+    /// sits at its padding box (expo/exact#1947), so they are inside the padding edge with the insets they had, on
+    /// both axes, under a mask too and through a layout transition, and D14's writer adds no floor. So under a
+    /// transparent border each indicator's ink shows, inside the padding edge.
     func testAScrollersIndicatorsKeepInsideItsPaddingEdge() throws {
         // Below the screen's top band, whose depth UIKit would add to the vertical indicator's insets.
         let p = Presenter(), window = UIWindow(frame: CGRect(x: 0, y: 200, width: 200, height: 200))
@@ -1191,8 +1195,9 @@ final class BoxLayerIOSTests: XCTestCase {
 
         // An 8 point transparent border: the padding box is 104 points square from (8, 8).
         p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 8.0])]))
-        insets(UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8), "the border's widths more, on both")
-        let edge = try XCTUnwrap((scroll.layer.mask as? CAShapeLayer)?.path), padding = CGRect(x: 8, y: 8, width: 104, height: 104)
+        insets(.zero, "none more at the padding box")
+        let padding = CGRect(x: 8, y: 8, width: 104, height: 104)
+        let edge = BorderPaint.roundedRect(padding, Array(repeating: CGSize(width: 16, height: 16), count: 4))
         for offset in [CGPoint.zero, CGPoint(x: 140, y: 140), CGPoint(x: 280, y: 280)] {
             scroll.contentOffset = offset
             bars = try indicators()
@@ -1204,7 +1209,7 @@ final class BoxLayerIOSTests: XCTestCase {
         let at = try shot()
         for (name, bar) in [("vertical", bars.vertical), ("horizontal", bars.horizontal)] {
             for corner in [CGPoint(x: bar.minX, y: bar.minY), CGPoint(x: bar.maxX, y: bar.minY), CGPoint(x: bar.maxX, y: bar.maxY), CGPoint(x: bar.minX, y: bar.maxY)] {
-                XCTAssertTrue(edge.contains(corner), "the \(name) indicator is inside the padding edge's mask: \(bar)")
+                XCTAssertTrue(edge.contains(corner), "the \(name) indicator is inside the padding edge: \(bar)")
             }
             let ink = at(CGPoint(x: bar.midX, y: bar.midY))
             XCTAssertNotEqual(ink, red, "the \(name) indicator's ink shows over the child at \(bar)")
@@ -1216,12 +1221,12 @@ final class BoxLayerIOSTests: XCTestCase {
 
         // Borders of other widths, and a layout transition, which masks at the same edge.
         p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 4.0, "border_width_left": 16.0])]))
-        insets(UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 4), "the new widths")
+        insets(.zero, "the new widths, masked at the padding box")
         node.layoutResize = CGSize(width: 0, height: 20); node.applyTransform(); node.applySurface()
-        insets(UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 4), "kept through a layout transition")
+        insets(.zero, "kept through a layout transition")
         let surfaceMask = try XCTUnwrap(scroll.layer.mask)
         p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 2.0, "border_width_top": 12.0, "border_width_right": 6.0])]))
-        insets(UIEdgeInsets(top: 12, left: 2, bottom: 2, right: 6), "new widths while the surface owns the mask")
+        insets(.zero, "new widths while the surface owns the mask")
         XCTAssertTrue(scroll.layer.mask === surfaceMask)
         p.apply(wireBatch([look(["border_radius": 24.0])]))
         insets(.zero, "the border removed while the surface owns the mask")
@@ -1229,7 +1234,8 @@ final class BoxLayerIOSTests: XCTestCase {
         during.verticalIndicator = [5, 0, 7, 0]; during.horizontalIndicator = [0, 9, 0, 3]
         ScrollInsetsIOS.write(scroll, in: window, terms: .init(), rows: during)
         let bare = (vertical: scroll.verticalScrollIndicatorInsets, horizontal: scroll.horizontalScrollIndicatorInsets)
-        /// What D14's writer writes under a padding mask: each inset at least the mask's depth on its edge.
+        /// What D14's writer writes under a padding mask: each inset at least the mask's depth on its edge, none at
+        /// the padding box.
         func floored(_ written: UIEdgeInsets) -> UIEdgeInsets {
             let mask = scroll.paddingInset
             return UIEdgeInsets(top: max(written.top, mask.top), left: max(written.left, mask.left),

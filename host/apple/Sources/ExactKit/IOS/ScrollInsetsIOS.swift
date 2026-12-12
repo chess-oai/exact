@@ -61,6 +61,8 @@ package struct ScrollInsetsIOS: Equatable {
         (scroll as? any SafeIndicators)?.rewrite = { _ = apply(true) }
         (scroll as? any SafeIndicators)?.clearPendingRewrite()
         view?.rewriteApplied = { apply(false) }
+        // Against the scroll view's own frame, which may lie at its node's padding box; `apply` projects again as it writes
+        let terms = view.map { terms.atPaddingBox($0.portInset) } ?? terms
         // Workaround (`SmoothScrollRetargetIOS.swift`): mark layout-pass rewrites so shifts defer to the next run-loop turn.
         SmoothScrollRetarget.withLayoutRewrite(fromLayout) {
         SafeAreaSteps.stepping {
@@ -226,6 +228,19 @@ package struct ScrollInsetsIOS: Equatable {
         if frame.maxX > window.bounds.maxX + half { visible[1] = min(band[1], device[1]) }
         if frame.minX < window.bounds.minX - half { visible[3] = min(band[3], device[3]) }
         return visible
+    }
+
+    /// Keeps what UIKit adds to the insets of a scroll view the writer holds, as a move of its frame takes it into a
+    /// safe-area band or out of one (`NodeView.syncScrollPort`), from moving its content: the content inset takes the
+    /// change back from `adjusted`, the insets as they were, until the writer's next write measures the band anew.
+    /// Where the terms take the band, that write gives it back. The writer's record moves by the same change, so the
+    /// refresh room UIKit holds in `contentInset.top` above it stays measurable by that write.
+    static func holdAdjusted(_ scroll: UIScrollView, at adjusted: UIEdgeInsets) {
+        guard let own = scroll as? any SafeIndicators, own.writtenWhole, scroll.adjustedContentInset != adjusted else { return }
+        writing += 1; defer { writing -= 1 }
+        let change = scroll.adjustedContentInset.less(adjusted)
+        scroll.contentInset = scroll.contentInset.less(change)
+        if let content = own.written?.content { own.written?.content = content.less(change) }
     }
 
     /// Gives a scroll view the writer holds back as its first write found it, once the kernel withdraws its terms (LLP
@@ -581,11 +596,13 @@ extension NodeView {
         let portMark: ListPortMark?
     }
 
-    /// Screen-space origin of `sv`'s scrollport in its window, used to compensate `contentOffset`
-    /// only by an actual scrollport screen shift during an active drag/deceleration.
+    /// Screen-space origin of `sv`'s content in its window at its offset, used to compensate `contentOffset`
+    /// only by an actual screen shift of the content during an active drag/deceleration. A scroll view moved to its
+    /// node's padding box moves its content back by as much (`ScrollView.portInset`), so that move is none.
     static func scrollScreenOrigin(_ sv: UIScrollView) -> CGPoint? {
         guard let window = sv.window, let superview = sv.superview else { return nil }
-        return superview.convert(sv.frame.origin, to: window)
+        let port = (sv as? ScrollView)?.portInset ?? .zero
+        return superview.convert(CGPoint(x: sv.frame.minX - port.left, y: sv.frame.minY - port.top), to: window)
     }
 
     /// Places `sv` at `scrollFrame` and fits its corners/content without writing `contentOffset` yet.
@@ -663,11 +680,14 @@ extension NodeView {
         guard let owner = termsOwner, sv.window != nil, sv.isDescendant(of: owner) else {
             return view.setCrossAxis(true, left: view.crossClearance.left, right: view.crossClearance.right, batched: batched)
         }
+        // The frame the scroll view will have: the box outset by the reach, or at its padding box (`paddingBoxInset`)
+        let port = paddingBoxInset(reach: nextReach)
         let projected = (grid.flatMap { place in superview.map { (place, $0) } }).map { place, parent in
             ScrollInsetsIOS.band(of: parent, in: owner, insets: owner.ordinaryBand, rect: unreachedFrameInParent(at: place)
-                .inset(by: UIEdgeInsets(top: -nextReach.top, left: -nextReach.left, bottom: -nextReach.bottom, right: -nextReach.right)))
+                .inset(by: UIEdgeInsets(top: port.top - nextReach.top, left: port.left - nextReach.left,
+                                        bottom: port.bottom - nextReach.bottom, right: port.right - nextReach.right)))
         } ?? ScrollInsetsIOS.band(of: sv, in: owner, insets: owner.ordinaryBand)
-        let containers = terms.container(band: projected)
+        let containers = portTerms(terms, reach: nextReach).container(band: projected)
         view.setCrossAxis(true, left: containers[3], right: containers[1], batched: batched)
     }
 
@@ -741,11 +761,7 @@ extension NodeView {
         let room = extras?.nativeScrollContentInsets ?? .zero
         // A keyboard toolbar's term stays out of the content's least height (`scrollFloor`), so short content rises only
         // by what the toolbar covers of it (LLP 1123 D7, `overlays-content`)
-        let keyboard = presenter?.keyboardPolicy == "overlays-content" ? terms.keyboard[2] : 0
-        if (extras?.keyboardInset ?? 0) != keyboard {
-            more.keyboardInset = keyboard
-            fitScroll()
-        }
+        if syncKeyboardFloor() { fitScroll() }
         let wrote = ScrollInsetsIOS.write(sv, in: owner, terms: terms, rows: ScrollInsetsIOS.Rows(style: style),
                                           held: ScrollInsetsIOS.edges(room.adding(UIEdgeInsets(top: 0, left: 0, bottom: extras?.pinnedRoom ?? 0, right: 0))),
                                           title: { [weak self] in self?.inlineTitleDepth }, ownerNow: { [weak self] in self?.termsOwner })

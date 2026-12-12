@@ -15,6 +15,8 @@ package final class ScrollportHolder: UIView {
     }
     /// The bars it holds, in order.
     var bars: [Bar] = []
+    /// The scroller it holds them for.
+    weak var owner: NodeView?
 
     package override init(frame: CGRect) {
         super.init(frame: frame)
@@ -77,9 +79,7 @@ package enum ScrollportBars {
     /// scroll view or collection, which a backend may just have mounted or a restyle moved.
     package static func raise(in parent: NodeView) {
         guard let holder = parent.scrollportHolder else { return }
-        let uniform = parent.number("border_width")
-        let border = UIEdgeInsets(top: parent.number("border_width_top", uniform), left: parent.number("border_width_left", uniform),
-                                  bottom: parent.number("border_width_bottom", uniform), right: parent.number("border_width_right", uniform))
+        let border = parent.scrollBorderWidths
         let frame = parent.laidOutBox.inset(by: border)
         let borderOrigin = CGPoint(x: border.left, y: border.top)
         if holder.frame != frame { holder.frame = frame }
@@ -87,9 +87,19 @@ package enum ScrollportBars {
         parent.bringSubviewToFront(holder)
     }
 
+    /// `holder`'s last view, a bar that left with an exit, is gone: the holder goes too, its scroller with none.
+    static func emptied(_ holder: ScrollportHolder) {
+        guard holder.subviews.isEmpty, !holder.bars.contains(where: { $0.view?.superview === holder }), let parent = holder.owner,
+              parent.scrollportHolder === holder else { return }
+        holder.removeFromSuperview()
+        parent.scrollportHolder = nil
+        parent.scrollPortChanged()
+    }
+
     private static func mount(_ bars: [NodeView], keeping ids: Set<UInt32>, in parent: NodeView, _ presenter: Presenter) {
         let holder = parent.scrollportHolder ?? {
             let made = ScrollportHolder(frame: parent.laidOutBox)
+            made.owner = parent
             parent.addSubview(made)
             parent.scrollportHolder = made
             return made
@@ -119,6 +129,8 @@ package enum ScrollportBars {
         } else {
             raise(in: parent)
         }
+        // A scroller with bars keeps its scroll view at the border box (`NodeView.paddingBoxInset`)
+        parent.scrollPortChanged()
     }
 }
 

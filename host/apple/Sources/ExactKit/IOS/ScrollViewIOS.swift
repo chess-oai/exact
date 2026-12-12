@@ -41,17 +41,6 @@ package final class PlainView: UIView {
     }
 }
 
-extension UIEdgeInsets {
-    /// Each side with `other`'s added.
-    func adding(_ other: UIEdgeInsets) -> UIEdgeInsets {
-        UIEdgeInsets(top: top + other.top, left: left + other.left, bottom: bottom + other.bottom, right: right + other.right)
-    }
-    /// Each side less `other`'s.
-    func less(_ other: UIEdgeInsets) -> UIEdgeInsets {
-        UIEdgeInsets(top: top - other.top, left: left - other.left, bottom: bottom - other.bottom, right: right - other.right)
-    }
-}
-
 /// A scroll view D14's writer writes whole (`ScrollInsetsIOS.write`): Exact's `ScrollView` and a grouped list's
 /// collection.
 package protocol SafeIndicators: UIScrollView {
@@ -176,7 +165,12 @@ package class ScrollView: UIScrollView, SafeIndicators {
     /// How far `content`'s origin is shifted into positive UIKit content coordinates
     /// (`>= 0`) so reversed overflow (`column-reverse`, `row-reverse`, RTL) lies in `0..<contentSize`.
     package var contentShift = CGPoint.zero { didSet { if contentShift != oldValue { fitContent() } } }
-    private var lastFittedContent: (CGSize, CGSize, CGPoint, CGFloat, Bool, Bool)?
+    /// The borders its frame leaves out at its node's padding box (`NodeView.syncScrollPort`), none at the border box:
+    /// `content`'s bounds origin takes the start ones, so the children stay in the node's border-box coordinates.
+    package internal(set) var portInset = UIEdgeInsets.zero { didSet { if portInset != oldValue { fitContent() } } }
+    /// Whether its offset stays where it is through UIKit's writes, while the port moves (`NodeView.syncScrollPort`).
+    var holdsOffset = false
+    private var lastFittedContent: (CGSize, CGSize, CGPoint, Bool, Bool)?
     /// `content` at the content's extent, the port's where the content is smaller or the style hides the axis: a
     /// child's UIKit safe area is its place against these edges, and the kernel, carrying a side band to the content,
     /// takes the content of an axis that only clips to end with the port (`scroll_ranges`, `kernel/src/scroll_extent.rs`).
@@ -185,12 +179,12 @@ package class ScrollView: UIScrollView, SafeIndicators {
     private func fitContent() {
         guard let content else { return }
         let bSize = bounds.size, cSize = contentSize
-        let fit = (bSize, cSize, contentShift, crossClearance.left, scrollsX, scrollsY)
+        let origin = CGPoint(x: portInset.left - contentShift.x - crossClearance.left, y: portInset.top - contentShift.y)
+        let fit = (bSize, cSize, origin, scrollsX, scrollsY)
         if let lastFittedContent, lastFittedContent == fit { return }
         lastFittedContent = fit
         let extent = CGRect(x: 0, y: 0, width: scrollsX ? max(bSize.width, cSize.width) : bSize.width,
                             height: scrollsY ? max(bSize.height, cSize.height) : bSize.height)
-        let origin = CGPoint(x: -contentShift.x - crossClearance.left, y: -contentShift.y)
         if content.frame != extent { content.frame = extent }
         guard content.bounds.origin != origin else { return }
         // Moved as the node's offset is (`bounds`): placed at once where the last frame did not show the node
@@ -245,7 +239,7 @@ package class ScrollView: UIScrollView, SafeIndicators {
         holdPaddingClip()
         paddingInset = inset
     }
-    private func holdPaddingClip() {
+    func holdPaddingClip() {
         guard paddingClip != nil || layer.mask != nil else { return }
         let origin = CGPoint(x: bounds.minX - frame.minX, y: bounds.minY - frame.minY)
         if let clip = paddingClip, layer.mask === clip {
@@ -389,7 +383,7 @@ package class ScrollView: UIScrollView, SafeIndicators {
         set {
             let old = super.bounds
             var newValue = newValue
-            if Self.suppressesFocusScroll { newValue.origin = old.origin }
+            if Self.suppressesFocusScroll || holdsOffset { newValue.origin = old.origin }
             // A person's scroll leaves an axis the style hides where it is (CSS `overflow: hidden` scrolls from a
             // script alone): UIKit's writes through a drag and its coast, a bounce off that axis's end among them,
             // keep the offset there, and the host's own land (`writingOffset`). Only inside the axis's range: UIKit's
@@ -445,6 +439,8 @@ package class ScrollView: UIScrollView, SafeIndicators {
         ScrollInsetsIOS.release(self)
         clearPendingRewrite()
         suppressingRewrite { clip(toPaddingEdge: nil, inset: .zero) }
+        portInset = .zero
+        layer.cornerRadius = 0
         contentInset = .zero
         verticalScrollIndicatorInsets = .zero
         horizontalScrollIndicatorInsets = .zero
@@ -587,16 +583,16 @@ package class ScrollView: UIScrollView, SafeIndicators {
         }
         set { super.accessibilityElements = newValue }
     }
+    package override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        portInset == .zero ? super.point(inside: point, with: event) : portContains(point)
+    }
     package override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         // UIView's own checks, without its walk of the subviews: the walk
         // below visits each of them, and walking twice at every nested
         // scroller made a touch on a list walk its rows four times.
         guard isHitTestVisible, isUserInteractionEnabled, self.point(inside: point, with: event) else { return nil }
-        let inEdge = (layer.mask as? CAShapeLayer).flatMap { mask in
-            mask.path.map { $0.contains(CGPoint(x: point.x - mask.frame.minX, y: point.y - mask.frame.minY)) }
-        } ?? true
         // The children are under `content`, whose own walk this one leads to
-        if inEdge, let child = NodeView.hitChildren(in: self, at: point, with: event) { return child }
+        if reachesContent(at: point), let child = NodeView.hitChildren(in: self, at: point, with: event) { return child }
         // A paragraph's scroller with nothing to scroll is its node, as on the
         // web, where a click on it bubbles to the button around it: a
         // `UIScrollView` keeps a touch from the responder chain. CSS makes one
@@ -1199,6 +1195,7 @@ extension NodeView {
     /// `scrollLeft` kept here back once the content stands. A list `collections` owns is left out and keeps what
     /// UIKit leaves.
     func placeScrollFrame(_ sv: UIScrollView, _ frame: CGRect) {
+        let frame = movePortFirst(sv) ? scrollFrame : frame
         guard sv.frame != frame else { return }
         if sv.frame.size != frame.size, sv === scroll, presenter?.collections.owns(id) != true, presenter?.leftBeforeFrame[id] == nil {
             presenter?.leftBeforeFrame[id] = sv.contentOffset.x + scrollLeftInset(sv)

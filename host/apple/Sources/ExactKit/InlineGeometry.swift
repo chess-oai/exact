@@ -483,8 +483,9 @@ extension NodeView {
         let point = CGPoint(x: sv.contentOffset.x + left, y: sv.contentOffset.y + top)
         // CSS's extents (`ScrollEvent`): the padding-box port inside UI insets (native padding
         // and footer room remain content), and the port plus the range UIKit clamps a settled
-        // offset to, so at the end `scrollHeight - scrollTop - clientHeight` is 0 (chat F4).
-        let inset = sv.adjustedContentInset, rawPort = scrollPort(sv).size, b = scrollBorderInsets
+        // offset to, so at the end `scrollHeight - scrollTop - clientHeight` is 0 (chat F4). The port loses the
+        // borders still inside the scroll view's frame (`portBorder`).
+        let inset = sv.adjustedContentInset, rawPort = scrollPort(sv).size, b = portBorder
         let port = CGSize(width: max(0, rawPort.width - b.left - b.right),
                           height: max(0, rawPort.height - b.top - b.bottom))
         let range = CGSize(width: max(0, sv.contentSize.width + inset.right - sv.bounds.width + left + shift.x),

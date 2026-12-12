@@ -752,9 +752,12 @@ extension NodeView {
     /// no clip box holds them. A scroller drawn past its box by reach (`setReach`),
     /// or with an outward focus outline, leaves the clip to its scroll view where
     /// that holds all it draws (`scrollHoldsContent`, or a scrollable pressable);
-    /// the node's own clip would cut off the reached strip or focus ring.
+    /// the node's own clip would cut off the reached strip or focus ring. A scroll view at the padding box
+    /// (`syncScrollPort`) clips all the node holds itself: a second, rounded clip on the node would cost a frame
+    /// at a bounce on a 120 Hz iPad (expo/exact#1947).
     package var clipsItself: Bool {
         #if os(iOS) || os(tvOS)
+        if let scroll, scrollHoldsContent, scroll.portInset != .zero { return false }
         if scrollView != nil, (scrollHoldsContent || kind == "button"), hasFocusOutline { return false }
         if materialClipsContent { return false }
         if reach != .zero, scrollHoldsContent { return false }

@@ -61,7 +61,9 @@ extension Presenter {
         guard let ended = leaving.removeValue(forKey: id) else { return false }
         ended.view.setGhost(false)
         for member in ended.members { member.clearSvgFocus(); svg?.forget(member.id); member.forget() }
+        let holder = ended.view.superview as? ScrollportHolder
         ended.view.removeFromSuperview()
+        if let holder { ScrollportBars.emptied(holder) }
         return true
     }
 

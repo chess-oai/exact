@@ -698,13 +698,12 @@ final class PresenceIOSTests: XCTestCase {
             p.apply(wireBatch([["op": "present", "id": 2, "property": "layout", "h": 0.0]]))
             XCTAssertNil(card.surface)
             XCTAssertFalse(card.layer.boxMask === surface.clip || card.layer.boxMask === surface.ownClip)
-            if border == 0 {
-                XCTAssertNil(scroll.layer.mask)
-            } else {
-                // A bordered scroller clips to its padding edge once the transition's clip goes
-                let edge = try XCTUnwrap(scroll.layer.mask as? CAShapeLayer)
-                XCTAssertFalse(edge === surface.clip)
-                XCTAssertEqual(edge.path?.boundingBoxOfPath, CGRect(x: 6, y: 6, width: 388, height: 38))
+            card.layer.displayIfNeeded()
+            XCTAssertNil(scroll.layer.mask, "the transition's clip gone, the scroll view clips with its bounds and radius")
+            if border != 0 {
+                // A bordered scroller's scroll view is at its padding box (expo/exact#1947)
+                XCTAssertEqual(scroll.frame, CGRect(x: 6, y: 6, width: 388, height: 38))
+                XCTAssertEqual(scroll.layer.cornerRadius, 14, "the padding edge's radius")
             }
             XCTAssertTrue(scroll.clipsToBounds)
             XCTAssertTrue(card.layer.mask === placementMask, "ending the resize does not end placement")
@@ -760,11 +759,15 @@ final class PresenceIOSTests: XCTestCase {
         p.apply(wireBatch([["op": "present", "id": 2, "property": "layout", "h": 0.0]]))
         XCTAssertTrue(child.superview === scroll.content, "the child must still scroll after the transition")
         XCTAssertTrue(scroll.clipsToBounds)
-        // The bordered scroller clips to its padding edge, the transition's clip gone
-        let edge = try XCTUnwrap(scroll.layer.mask as? CAShapeLayer)
-        XCTAssertFalse(edge === transition)
-        XCTAssertEqual(edge.path?.boundingBoxOfPath, CGRect(x: 6, y: 6, width: 388, height: 38))
-        XCTAssertTrue(card.clipsToBounds, "the laid-out clip returns when the surface ends")
+        // The transition's clip gone, the bordered scroller's scroll view is at its padding box and clips with its
+        // bounds and radius (expo/exact#1947)
+        card.layer.displayIfNeeded()
+        XCTAssertFalse(scroll.layer.mask === transition)
+        XCTAssertNil(scroll.layer.mask)
+        XCTAssertEqual(scroll.frame, CGRect(x: 6, y: 6, width: 388, height: 38))
+        XCTAssertGreaterThan(scroll.layer.cornerRadius, 0)
+        XCTAssertFalse(card.clipsToBounds, "its scroll view at the padding box is its one clip when the surface ends")
+        XCTAssertFalse(card.layer.masksToBounds)
     }
 
     func testRemovingScrollingDuringAResizeRestoresVisibleOverflow() throws {

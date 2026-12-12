@@ -520,6 +520,11 @@ final class CollectionHost: ListHosting {
         for op in batch.ops where op.op == .collections {
             guard let snapshots = op.collections else { continue }
             let live = Set(snapshots.map(\.view))
+            #if os(iOS) || os(tvOS)
+            // A windowed list keeps its scroll view at the border box (`NodeView.paddingBoxInset`): one that gains or
+            // loses its snapshot moves between the two, once `entries` says which it is
+            let owned = Set(entries.keys).symmetricDifference(live)
+            #endif
             entries = entries.filter { live.contains($0.key) }
             for view in animating.subtracting(live) { stopAnimation(view) }
             retireOwed = retireOwed.filter { live.contains($0.key) }
@@ -590,6 +595,9 @@ final class CollectionHost: ListHosting {
             }
             if !fillPending.isEmpty { requestFill?() }
             syncRowOwners()
+            #if os(iOS) || os(tvOS)
+            for view in owned { presenter?.views[view]?.scrollPortChanged() }
+            #endif
         }
         if !entries.isEmpty, stopTracking == nil { startTracking() }
         if entries.isEmpty { stopTracking?(); stopTracking = nil; interaction = nil }

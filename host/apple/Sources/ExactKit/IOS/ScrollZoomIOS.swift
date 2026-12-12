@@ -43,7 +43,7 @@ extension NodeView {
     }
     /// D3 in `sv`'s port (`ScrollZoom.swift`).
     func zoomPlace(_ z: CGFloat, child: NodeView, in sv: UIScrollView) -> (shift: CGPoint, used: CGSize) {
-        zoomPlace(z, child: child, frame: child.laidOutFrame, port: scrollPort(sv).size)
+        zoomPlace(z, child: child, frame: scrollContentFrame(child), port: scrollPort(sv).size)
     }
 
     /// How far the content reaches under the zoom, which `fitScroll` sizes the scroller to.
@@ -85,7 +85,7 @@ extension NodeView {
         }
         return zoom.settledPort != scrollPort(sv).size
             || zoom.settledScale != sv.zoomScale
-            || zoom.settledChildFrame != child.laidOutFrame
+            || zoom.settledChildFrame != scrollContentFrame(child)
     }
 
     func settleZoomIfNeeded(emptyBatch: Bool) {
@@ -141,7 +141,7 @@ extension NodeView {
     /// To zoom `z`, keeping the child's point under `focal` (in the scroller's
     /// visible bounds, from their top left) where it was at `before`.
     func moveZoom(_ sv: UIScrollView, child: NodeView, from before: (z: CGFloat, offset: CGPoint), to z: CGFloat, focal: CGPoint, animated: Bool) {
-        let lead = child.laidOutFrame.origin, was = zoomPlace(before.z, child: child, in: sv).shift
+        let lead = scrollContentFrame(child).origin, was = zoomPlace(before.z, child: child, in: sv).shift
         let u = CGPoint(x: (before.offset.x + focal.x - lead.x - was.x) / before.z, y: (before.offset.y + focal.y - lead.y - was.y) / before.z)
         let apply = { [weak self] in
             guard let self else { return }
@@ -172,7 +172,7 @@ extension NodeView {
             if child.flightLook == nil { child.applyTransform() }
         }
         fitScroll()
-        let f = child.laidOutFrame
+        let f = scrollContentFrame(child)
         if zoom.proxy.bounds.size != f.size { zoom.proxy.bounds.size = f.size }
         let centre = CGPoint(x: f.minX + shift.x + f.width * z / 2, y: f.minY + shift.y + f.height * z / 2)
         if zoom.proxy.center != centre { zoom.proxy.center = centre }

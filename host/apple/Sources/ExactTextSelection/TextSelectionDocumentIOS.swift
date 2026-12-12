@@ -101,8 +101,9 @@ final class SelectionDocument {
         let size: CGSize
         if let scroll = container.scrollHolder {
             // Match `ScrollView.fitContent`: reversed overflow (`row-reverse`, `column-reverse`, RTL)
-            // shifts `container.bounds.origin` to `-contentShift` so negative coordinates stay inside the surface.
-            origin = CGPoint(x: -scroll.contentShift.x, y: -scroll.contentShift.y)
+            // shifts `container.bounds.origin` to `-contentShift` so negative coordinates stay inside the surface,
+            // and a scroll view at its node's padding box moves it by the start borders (`portInset`).
+            origin = CGPoint(x: scroll.portInset.left - scroll.contentShift.x, y: scroll.portInset.top - scroll.contentShift.y)
             size = CGSize(width: max(scroll.bounds.width, scroll.contentSize.width),
                           height: max(scroll.bounds.height, scroll.contentSize.height))
         } else {

@@ -471,7 +471,11 @@ final class ReachIOSTests: XCTestCase {
             "bounds=\(vc.view.bounds) winSafe=\(localWindow.safeAreaInsets) vcSafe=\(vc.view.safeAreaInsets) bar=\(nav.navigationBar.frame)"
         }) {
             localWindow.layoutIfNeeded()
-            return vc.view.bounds.width > 100 && vc.view.safeAreaInsets.top > localWindow.safeAreaInsets.top + 10
+            // The split view may already sit below the window's top band.
+            // Compare the bar and safe area in the controller's coordinates.
+            let bar = nav.navigationBar.convert(nav.navigationBar.bounds, to: vc.view)
+            return vc.view.bounds.width > 100 && bar.height > 10
+                && abs(vc.view.safeAreaInsets.top - bar.maxY) < 1
         }
 
         p.viewport.frame = vc.view.bounds
@@ -670,7 +674,8 @@ final class ReachIOSTests: XCTestCase {
                 "totalExtent": 1200, "rows": [["view": 2, "root": 2, "epoch": 1]], "correction": NSNull()]]],
             ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
             ["op": "create", "id": 2, "kind": "view", "style": [:]],
-            ["op": "create", "id": 3, "kind": "scroll", "style": ["overflow_x": "scroll", "overflow_y": "hidden", "border_width_top": 3]],
+            ["op": "create", "id": 3, "kind": "scroll", "style": ["overflow_x": "scroll", "overflow_y": "hidden", "border_width_top": 3,
+                                                                    "border_radius_top_left": 12]],
             ["op": "children", "id": 2, "ids": [3]],
             ["op": "children", "id": 1, "ids": [2]],
             ["op": "roots", "ids": [1]],
@@ -681,6 +686,7 @@ final class ReachIOSTests: XCTestCase {
             ["op": "content", "id": 3, "w": 1000.0, "h": 120.0],
         ]))
         let inner = try XCTUnwrap(p.views[3]), sv = try XCTUnwrap(inner.scroll)
+        inner.layer.displayIfNeeded()
         // Verify `ScrollInsetsIOS.release` clears a queued layout rewrite on a D14-claimed scroller.
         let wrote = ScrollInsetsIOS.write(sv, in: host.view, terms: .init(), rows: .init())
         XCTAssertTrue(wrote)
@@ -697,8 +703,10 @@ final class ReachIOSTests: XCTestCase {
         sv.contentInsetAdjustmentBehavior = .always
         sv.automaticallyAdjustsScrollIndicatorInsets = false
         sv.implicitRevealRoom = 24
+        // Its scroll view at the padding box, masked by an edge its layer can't say (one rounded corner)
         XCTAssertTrue(sv.hasPaddingClip, "bordered scroll view carries a paddingClip mask")
-        XCTAssertEqual(sv.paddingInset.top, 3, accuracy: 0.5)
+        XCTAssertEqual(sv.portInset.top, 3, accuracy: 0.5)
+        XCTAssertEqual(sv.paddingInset, .zero, "its indicators are inside the padding box already")
         inner.followsEndAfterInteraction = true
         inner.more.pendingScrollTransfer = true
         inner.heldSize = CGSize(width: 1000, height: 120)
@@ -717,6 +725,8 @@ final class ReachIOSTests: XCTestCase {
         XCTAssertFalse(sv.hasPaddingClip)
         XCTAssertNil(sv.layer.mask)
         XCTAssertEqual(sv.paddingInset, .zero)
+        XCTAssertEqual(sv.portInset, .zero, "a parked scroll view is at no padding box")
+        XCTAssertEqual(sv.layer.cornerRadius, 0)
         XCTAssertFalse(sv.isRewriteOwed)
         XCTAssertEqual(sv.contentInset, .zero)
         XCTAssertEqual(sv.verticalScrollIndicatorInsets, .zero)
@@ -733,9 +743,9 @@ final class ReachIOSTests: XCTestCase {
         XCTAssertNil(inner.scrollWritten)
     }
 
-    /// Clearing or restoring `paddingInset` inside `placePreparedScroll(_:)` and `writeTerms()` must not
-    /// synchronously fire a stale `rewrite?()` with the previous `ScrollTerms` before `writeTermsInsets` runs,
-    /// while a standalone border change outside terms settlement still rewrites indicators.
+    /// Moving the scroll view off and back onto its padding box (`ScrollView.portInset`) inside
+    /// `placePreparedScroll(_:)` and `writeTerms()` must not synchronously fire a stale `rewrite?()` with the previous
+    /// `ScrollTerms` before `writeTermsInsets` runs; its indicators need no border inset at the padding box.
     func testPaddingInsetDoesNotFireStaleRewriteDuringTermsReachSettlement() throws {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
         let host = UIViewController()
@@ -766,7 +776,8 @@ final class ReachIOSTests: XCTestCase {
             termsOp(reach: 0, reserved: nil),
         ]))
         let node = try XCTUnwrap(p.views[1]), scroll = try XCTUnwrap(node.scroll)
-        XCTAssertEqual(scroll.paddingInset.top, 2, accuracy: 0.5)
+        XCTAssertEqual(scroll.portInset.top, 2, accuracy: 0.5)
+        XCTAssertEqual(scroll.paddingInset, .zero)
         XCTAssertTrue(scroll.writtenWhole)
 
         // 1. Batched `placePreparedScroll` -> `finishTerms` path (growing reach 0 -> 60 clears paddingInset).
@@ -777,8 +788,8 @@ final class ReachIOSTests: XCTestCase {
             ["op": "frame", "id": 1, "x": 0.0, "y": 60.0, "w": 300.0, "h": 240.0],
             termsOp(reach: 60, reserved: 90),
         ]))
-        XCTAssertEqual(staleRewrites, 0, "placePreparedScroll must suppress stale paddingInset rewrite before finishTerms")
-        XCTAssertEqual(scroll.paddingInset.top, 0, accuracy: 0.5)
+        XCTAssertEqual(staleRewrites, 0, "placePreparedScroll must suppress a stale rewrite before finishTerms")
+        XCTAssertEqual(scroll.portInset, .zero, "a reaching scroll view is at the border box")
         XCTAssertEqual(scroll.adjustedContentInset.top, 90, accuracy: 0.5)
 
         // 2. Direct `writeTerms()` path (shrinking reach 60 -> 0 restores paddingInset).
@@ -789,16 +800,17 @@ final class ReachIOSTests: XCTestCase {
                                             keyboard: [0, 0, 0, 0], bandReaches: [true, true, true, true],
                                             container: [true, true, true, true])
         XCTAssertTrue(node.writeTerms())
-        XCTAssertEqual(staleRewrites, 0, "writeTerms must suppress stale paddingInset rewrite before writeTermsInsets")
-        XCTAssertEqual(scroll.paddingInset.top, 2, accuracy: 0.5)
-        XCTAssertEqual(scroll.verticalScrollIndicatorInsets.top, 2, accuracy: 0.5)
+        XCTAssertEqual(staleRewrites, 0, "writeTerms must suppress a stale rewrite before writeTermsInsets")
+        XCTAssertEqual(scroll.portInset.top, 2, accuracy: 0.5)
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets.top, 0, accuracy: 0.5)
 
         // 3. Standalone border change outside terms settlement still triggers `rewrite` immediately.
         p.apply(wireBatch([
             ["op": "style", "id": 1, "style": ["overflow_y": "scroll", "border_width_top": 6]],
         ]))
-        XCTAssertEqual(scroll.paddingInset.top, 6, accuracy: 0.5)
-        XCTAssertEqual(scroll.verticalScrollIndicatorInsets.top, 6, accuracy: 0.5)
+        XCTAssertEqual(scroll.portInset.top, 6, accuracy: 0.5)
+        XCTAssertEqual(scroll.frame.minY, 6, accuracy: 0.5, "a standalone border change moves the scroll view")
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets.top, 0, accuracy: 0.5)
     }
 }
 

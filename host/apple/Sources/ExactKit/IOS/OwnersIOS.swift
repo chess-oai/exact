@@ -712,7 +712,7 @@ package final class OwnerBlocks {
                 guard passes < 8 else {
                     presenter.session?.log("scroll terms: \(termsCame) still asked for after 8 passes; they are written with the next batch")
                     syncCovers()
-                    for id in termsCame { if let v = presenter.views[id], let sv = v.scrollView, sv.frame != v.scrollFrame { sv.frame = v.scrollFrame } }
+                    for id in termsCame { if let v = presenter.views[id], let sv = v.scrollView, sv.frame != v.scrollFrame { v.movePortFirst(sv); sv.frame = v.scrollFrame; v.scrollPortChanged() } }
                     return true
                 }
                 passes += 1
@@ -831,6 +831,9 @@ package final class OwnerBlocks {
         let oldTerms = v.extras?.scrollTerms
         let nextTerms = ScrollTerms(reply: op.payload)
         v.more.scrollTerms = nextTerms
+        // An additive reservation keeps the scroll view at the border box (`NodeView.paddingBoxInset`)
+        let additive = { (terms: ScrollTerms?) in terms?.bandExtra.contains { $0 != nil } == true }
+        if additive(oldTerms) != additive(nextTerms) { v.scrollPortChanged() }
         if v.scrollView != nil { write(op.id) }
         if oldTerms?.pinnedDepth != nextTerms?.pinnedDepth { termsChanged.insert(op.id) }
     }
