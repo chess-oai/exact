@@ -92,6 +92,17 @@ pub(crate) const fn band(rank: u32) -> u8 {
     }
 }
 
+/// Whether a placed, off-screen picture is close enough to prefetch on either
+/// scroll axis. A rank's distance is in points, measured past the clipped port.
+pub(crate) fn near_port(rank: u32, viewport: (f32, f32)) -> bool {
+    let distance = match band(rank) {
+        2 => rank - RANK_AHEAD_BASE,
+        3 => rank - RANK_BEHIND_BASE,
+        _ => return false,
+    };
+    distance as f32 <= 0.5 * viewport.0.min(viewport.1)
+}
+
 /// Whether a queued demand's rank shifted enough to warrant updating the raster gate.
 pub(crate) const fn rank_changed(old: u32, new: u32) -> bool {
     band(old) != band(new) || old.abs_diff(new) >= 16

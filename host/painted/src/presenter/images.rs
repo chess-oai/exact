@@ -1,16 +1,25 @@
 //! Visibility comes from the native painter's nested scroll/clip geometry.
 use super::*;
 
-/// `EXACT_PICTURES_AT_MOUNT=1`: every mounted picture is asked for, in view
-/// or not. For a host whose rows a reader moves before this presenter hears
-/// of the scroll (the Android canvas host: its window leads the travel, and
-/// the reader draws a mounted row where the scroll has brought it): there a
-/// row is on screen before its box is in this viewport, and a picture asked
-/// for only then came frames late (heavy at 24,000 dp/s: 39% of the view
-/// was pictures not yet there, against 28% once they are asked at mount;
-/// most were held decoded and only waiting to be asked for).
-static AT_MOUNT: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var("EXACT_PICTURES_AT_MOUNT").is_ok_and(|v| v != "0"));
+#[derive(PartialEq, Eq)]
+enum PicturePrefetch {
+    Visible,
+    Nearby,
+    Mounted,
+}
+
+// Android's reader can bring a row on screen before the presenter sees the scroll.
+// Keep nearby pictures ready without letting distant mounted rows and nested strips
+// pin the decode budget needed by the pictures on screen.
+static PREFETCH: std::sync::LazyLock<PicturePrefetch> =
+    std::sync::LazyLock::new(
+        || match std::env::var("EXACT_PICTURES_AT_MOUNT").as_deref() {
+            Ok("0") => PicturePrefetch::Visible,
+            Ok(_) => PicturePrefetch::Mounted,
+            Err(_) if cfg!(target_os = "android") => PicturePrefetch::Nearby,
+            Err(_) => PicturePrefetch::Visible,
+        },
+    );
 
 impl<D: DataSource> Presenter<D> {
     pub(crate) fn sync_canvases(&mut self, frame: bool) -> bool {
@@ -401,12 +410,12 @@ impl<D: DataSource> Presenter<D> {
             self.brush.paint_epoch != Some(epoch) || self.brush.viewport != viewport
         };
         let placed = |id: ViewId, was_visible: bool| -> crate::image::order::Placement {
-            use crate::image::order::{score_rect, Placement, Shown, RANK_UNPLACED};
+            use crate::image::order::{near_port, score_rect, Placement, Shown, RANK_UNPLACED};
             if status_sizes.get(&id).is_some_and(|&s| s > 0)
                 || bar_sizes.get(&id).is_some_and(|&(s, _)| s > 0)
             {
                 return Placement {
-                    visible: true,
+                    visible: *PREFETCH != PicturePrefetch::Nearby || initial_mounts || boxes_stale,
                     on_screen: true,
                     rank: 1,
                     zoom: 1.,
@@ -523,13 +532,11 @@ impl<D: DataSource> Presenter<D> {
                     .filter(|_| !drawn_off_box(host, &self.zooms, &self.brush, id))
                     .map_or(Shown::None, Shown::Box)
             };
-            let visible = if initial_mounts || *AT_MOUNT {
-                true
-            } else if boxes_stale {
-                on_screen || was_visible
-            } else {
-                on_screen
-            };
+            let visible = initial_mounts
+                || on_screen
+                || *PREFETCH == PicturePrefetch::Mounted
+                || boxes_stale && was_visible
+                || *PREFETCH == PicturePrefetch::Nearby && near_port(rank, viewport);
             Placement {
                 visible,
                 on_screen,
