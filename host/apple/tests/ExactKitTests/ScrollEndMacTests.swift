@@ -3,9 +3,7 @@ import AppKit
 import XCTest
 @testable import ExactKit
 
-/// DOM's `scrollend` on AppKit (`ScrollEndMac.swift`): a live scroll ends
-/// with its notification, on the next turn; a move outside one ends once the offset
-/// has been still for `ScrollEnd.quiet`; each scroll ends once.
+/// Live scrolls end a turn after their notification. Other moves end once the offset goes quiet.
 final class ScrollEndMacTests: XCTestCase {
     private func scroller() throws -> (Presenter, NodeView, NSScrollView) {
         _ = NSApplication.shared
@@ -22,6 +20,19 @@ final class ScrollEndMacTests: XCTestCase {
     }
     private func spin(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
     private func move(_ sv: NSScrollView, to y: CGFloat) { sv.contentView.scroll(to: NSPoint(x: 0, y: y)); sv.reflectScrolledClipView(sv.contentView) }
+
+    func testReplacedAndFinishedChecksReleaseTheirCaptures() {
+        let end = ScrollEnd()
+        var calls = [Int]()
+        var token: NSObject? = NSObject()
+        weak var retained = token
+        for i in 1...2 {
+            end.settle { [token] in withExtendedLifetime(token) { calls.append(i) } }
+        }
+        token = nil
+        waitFor("both checks release their captures") { retained == nil }
+        XCTAssertEqual(calls, [2])
+    }
 
     func testAMoveOutsideALiveScrollEndsOnceStill() throws {
         let (p, _, sv) = try scroller()

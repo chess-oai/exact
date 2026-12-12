@@ -1,12 +1,6 @@
-// DOM's `scrollend` on a scroll container or a list (both Apple platforms):
-// owed once the offset moves, and sent when that scroll is over — the
-// person's gesture with its momentum, or an animation — after the last
-// `scroll`. A move nothing brackets (a jump the app wrote, a wheel that
-// reports no gesture) is over once the offset has been still for `quiet`,
-// as a browser ends a programmatic scroll's.
 import Foundation
 
-/// One scroller's owed `scrollend`.
+/// Send one `scrollend` after the last move, once the gesture, momentum or animation ends.
 final class ScrollEnd {
     /// How long an unbracketed move waits for the next one.
     static let quiet: TimeInterval = 0.1
@@ -28,14 +22,11 @@ final class ScrollEnd {
     }
 
     private(set) var owed = false
-    /// Whether the scroll has already completed and queued its `scrollend` completion (as opposed to an
-    /// unfinished live gesture or animation whose scroll box disappearing aborts it).
+    /// A queued completion survives hiding the scroll box. An unfinished gesture or animation does not.
     private(set) var queuedEnd = false
     /// Whether a queued `scrollend` callback arrived while the scroller had no layout box and waits to flush when shown.
     private(set) var needsFlushAfterShow = false
-    /// Where the offset was last seen (and its top inset on iOS): a report
-    /// that moves nothing (a resize, an inset that leaves the offset) owes
-    /// nothing, as a `scroll` would not fire.
+    /// Last offset, iOS inset and scale. Reports of unchanged geometry owe no event.
     private var seen: (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
     /// A live scroll (AppKit's gesture and momentum, or an agent drag) is running.
     var live = false
@@ -63,19 +54,17 @@ final class ScrollEnd {
         return true
     }
 
-    /// Run `check` once the offset has been still for `quiet`, unless it
-    /// moves again first.
+    /// Replacing a check restarts the quiet period. A check must not capture its own work item.
     func settle(_ check: @escaping () -> Void) {
         settle?.cancel()
         queuedEnd = true
         needsFlushAfterShow = false
-        var work: DispatchWorkItem?
-        work = DispatchWorkItem { [weak self] in
-            if let self, self.settle === work { self.settle = nil }
+        let work = DispatchWorkItem { [weak self] in
+            self?.settle = nil
             check()
         }
         settle = work
-        if let work { DispatchQueue.main.asyncAfter(deadline: .now() + Self.quiet, execute: work) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.quiet, execute: work)
     }
     /// Mark that a bracketed scroll finished and queued its `scrollend` completion.
     func markQueuedEnd() {
@@ -90,8 +79,7 @@ final class ScrollEnd {
     /// A gesture or animation whose end is reported holds the scroll.
     func hold() { settle?.cancel(); settle = nil; queuedEnd = false; needsFlushAfterShow = false }
 
-    /// The scroller lost its layout box (`display: none`). Abort unfinished scrolling so a hide/show before
-    /// its callback never retains stale work, while leaving an already-queued end intact.
+    /// Abort unfinished scrolling on `display: none`. Keep an already-queued end.
     func didLoseLayoutBox() {
         guard live || elementAnimation != nil || !queuedEnd else { return }
         settle?.cancel(); settle = nil
