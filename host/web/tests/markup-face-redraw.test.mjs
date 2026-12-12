@@ -4,7 +4,7 @@ import { buildEditor } from '../../web-js/module.mjs';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { browserMissing } from '../../../scripts/agent-playwright.mjs';
 import { engineTests } from '../../../scripts/coverage.mjs';
-import { modelSeeds, generateModelCases, predictModelCase, runModelCase, firefoxMultiRangeCases, runFirefoxMultiCase } from './markup-face-model.mjs';
+import { modelSeeds, generateModelCases, predictModelCase, runModelCase, deleteWordForward, firefoxMultiRangeCases, runFirefoxMultiCase } from './markup-face-model.mjs';
 
 const engines = ['chromium', 'firefox', 'webkit'];
 const missing = new Map(await Promise.all(engines.map(async engine => [engine, await browserMissing(engine)])));
@@ -960,7 +960,7 @@ for (const engine of engines) {
       }, bobAbcdef);
       expect(r13a1).toEqual({ patches: 0, writes: 1, reassertions: 0, before: [1, 5, 17, 'forward'], text: '@bob\nX' });
 
-      // R13-A2: 0..2 plus active caret 5 in hi @abcdef there, face delivery, and Option+Delete match origin/main (hi @abcdef).
+      // R13-A2: with range 0..2 and caret 5, deleting the next word after face delivery leaves "hi @abcdef".
       await prepare(page, 'hi @abcdef there', empty);
       await page.evaluate(() => {
         const text = field.firstChild.firstChild, s = getSelection();
@@ -973,7 +973,7 @@ for (const engine of engines) {
       expect(await redraw(page, abcdef)).toEqual([1, 0]);
       await settle(page);
       expect(await page.evaluate(() => [getSelection().rangeCount, field.selectionStart, field.selectionEnd])).toEqual([1, 10, 10]);
-      await key(page, 'Alt+Delete');
+      await key(page, deleteWordForward);
       await expectSource(page, 'hi @abcdef');
 
       // R13-B1: 5..6 (and 3-range 0..1, 7..8) plus caret 16 in hi @abcdef there, face delivery, and typing 'x' match origin/main.
