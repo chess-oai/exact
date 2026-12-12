@@ -39,8 +39,10 @@ final class GalleryUITests: XCTestCase {
         let scroll = app.otherElements["gallery"].firstMatch
         var readings: [[String: Any]] = []
         func record(_ step: String) {
-            let rangeTitle = app.staticTexts["range-css-title"], title = bar.staticTexts["CSS color spaces"].firstMatch
-            readings.append(["step": step, "headerBottom": bar.frame.maxY, "barShown": title.exists && title.isHittable,
+            // A large title can keep the previous page's accessibility label on iOS 27.1. The bar itself
+            // has the current title and stops accepting touches when it hides, even though it keeps its frame.
+            let rangeTitle = app.staticTexts["range-css-title"]
+            readings.append(["step": step, "headerBottom": bar.frame.maxY, "barShown": bar.isHittable,
                              "barTop": app.otherElements["range-bar-css"].firstMatch.frame.minY,
                              "rangeTop": range.frame.minY,
                              "titleControlGap": range.frame.minX - rangeTitle.frame.maxX,
@@ -66,13 +68,13 @@ final class GalleryUITests: XCTestCase {
             XCTAssertTrue(abs(top - expanded) < 1 || abs(top - collapsed) < 1,
                           "A swipe of either velocity leaves the header expanded or collapsed: \(reading)")
         }
-        // Read the bar's foot only while it shows its title: a bar UIKit hides keeps its accessibility frame
         for reading in readings where reading["barShown"] as? Bool == true {
             XCTAssertEqual(try XCTUnwrap(reading["barTop"] as? CGFloat),
                            try XCTUnwrap(reading["headerBottom"] as? CGFloat), accuracy: 1,
                            "The range bar starts at the bottom of the header: \(reading)")
         }
         XCTAssertEqual(readings.first?["barShown"] as? Bool, true)
+        XCTAssertEqual(readings[3]["barShown"] as? Bool, true, "The header shows again after scrolling back to the top")
         for reading in readings {
             XCTAssertEqual(reading["hittable"] as? Bool, true)
             XCTAssertEqual(try XCTUnwrap(reading["titleControlGap"] as? CGFloat), 16, accuracy: 0.5,

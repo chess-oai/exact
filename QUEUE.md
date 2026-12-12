@@ -15,6 +15,7 @@ ruling, and then those that wait for a device or for a Windows or Android sessio
 
 ## New
 
+- **Large title accessibility on iOS 27.1** (2026-12-12). Switching from Typography to CSS color spaces in UI Gallery leaves the old accessibility label on the large title. A plain UIKit stack does the same after `setViewControllers(_:animated:)`. Check what VoiceOver announces on a device.
 - **iOS search field during keyboard dismissal** (2026-12-12). Check whether `KeyboardDrag.carriedOnKeys` misses a field above a docked keyboard when UIKit leaves the guide beside the window after a back swipe. A floating keyboard beside the field must still leave it alone.
 - **iOS panel siblings** (2026-12-12). `PanelSiblingsIOS.swift` compares rows with the drawn bottom of each holder. Test a row between a route’s laid-out and drawn bottoms to see whether the comparison needs `laidOutBox`.
 - **Bar item pointer test on the folded Duo** (2026-12-12). `AgentBarPointerIOSTests.testAHostedItemBubblesPointersWithoutPressing` missed the item in one of four runs. Trace when the bar shows the item relative to the end of the push and the tap.
