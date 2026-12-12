@@ -594,11 +594,12 @@ fn rows(
             out.refused.push(e);
             return false;
         }
-        if !tags::style(&a.name) {
+        // A declaration can shadow a token even if its value has no var().
+        let custom = a.name.strip_prefix("--");
+        if !tags::style(&a.name) || (custom.is_none() && !mentions(&a.value, &|_| true)) {
             return true;
         }
-        let name = a.name.strip_prefix("--").unwrap_or_default();
-        if tokens.parsed && tokens.names.iter().any(|(n, _)| n == name) {
+        if let Some(name) = custom.filter(|n| tokens.parsed && tokens.declares(n)) {
             let why = Why::Token(name.to_string());
             out.refused
                 .push(refusal(a, why, "", a.span, tokens, hint_mode));

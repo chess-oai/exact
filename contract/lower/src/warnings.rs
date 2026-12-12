@@ -238,8 +238,11 @@ pub(crate) fn with_text_styles(
     let mut seen_alert_font = BTreeSet::new();
     let mut role_cache = crate::alert_role::RoleCache::default();
     let mut undeclared = Vec::new();
+    let (mut transform_drag, mut height_drag) = (false, false);
     for (visit, (in_root, back, guards, view_bindings)) in visits {
         if let Some((tag, positional, attrs)) = visit.element() {
+            transform_drag |= has(attrs, "transformDragFor");
+            height_drag |= has(attrs, "heightDragFor");
             // @ref LLP 1123 D5 — an argument's `var()` that only its fallback answers, where a row reads it.
             crate::var_tokens::carried_undeclared(attrs, var_tokens, &mut undeclared);
             // A component used twice is inlined twice: one line for its source.
@@ -391,7 +394,7 @@ pub(crate) fn with_text_styles(
     // @ref LLP 1116.016 D4 — a row that searches another data list; LLP 1017.003 D3, its own; LLP 1142 D6, a key by position.
     out.extend(rows::row_lookup(&checking));
     // @ref LLP 1116.020 D1 — a `delete=` no list row holds.
-    let mut drag_rows = BTreeMap::new();
+    let mut drag_rows = (transform_drag || height_drag).then(BTreeMap::new);
     out.extend(crate::swipe_rows::unplaced(checked, &mut drag_rows));
     // @ref LLP 1116.011 D2.1 — a RoundButton label of more than a word.
     out.extend(parts::round_button_label(&checking));
@@ -410,8 +413,12 @@ pub(crate) fn with_text_styles(
     sounds::undeclared(&checking, &mut out);
     geometry::unnamed(&checking, &mut out);
     navigation_back::unnamed(&checked_view, &mut out);
-    transform::owners(checked, &mut out);
-    transform_drag::check(&checked_view, &checked.file.styles, &drag_rows, &mut out);
+    if transform_drag {
+        transform::owners(checked, &mut out);
+    }
+    if let Some(rows) = &drag_rows {
+        transform_drag::check(&checked_view, &checked.file.styles, rows, &mut out);
+    }
     // @ref LLP 1027.005 D6 — an identifying argument of the launch's own.
     launch::launch_identity(root, checked.file, &mut out);
     width::width_padding(&checked_view, &checked.file.styles, &mut out);
@@ -681,10 +688,17 @@ struct Clock<'a> {
     fns: &'a [FnDecl],
     /// Each state's and derive's kinds, from what is assigned to it; empty
     /// while not yet resolved.
-    names: BTreeMap<String, Kinds>,
+    names: BTreeMap<&'a str, Kinds>,
+    changed: bool,
 }
 
-impl Clock<'_> {
+impl<'a> Clock<'a> {
+    fn add(&mut self, name: &'a str, kinds: Kinds) {
+        let old = self.names.entry(name).or_default();
+        self.changed |= kinds & !*old != 0;
+        *old |= kinds;
+    }
+
     /// Whether `e` may be a launch-relative time.
     fn mark(&self, e: &Expr, locals: &[(String, Kinds)], depth: u32) -> bool {
         self.kinds(e, locals, depth) & TIME != 0
@@ -697,7 +711,7 @@ impl Clock<'_> {
             Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(_) => CONST,
             Expr::Ident(name, _) => match locals.iter().rev().find(|(n, _)| n == name) {
                 Some(&(_, kinds)) => kinds,
-                None => self.names.get(name).copied().unwrap_or(UNSEEN),
+                None => self.names.get(name.as_str()).copied().unwrap_or(UNSEEN),
             },
             Expr::Member(_, field, _) if field == "epochAtZero" => EPOCH,
             Expr::Member(inner, _, _) => UNSEEN | (k(inner) & (TIME | EPOCH)),
@@ -766,25 +780,12 @@ impl Clock<'_> {
     }
 }
 
-/// The states an assignment computes from themselves (`mark = performanceNow() - mark`).
-fn self_assigned(body: &[Stmt], out: &mut BTreeSet<String>) {
-    for s in Stmt::walk(body) {
-        if let Stmt::Assign { target, expr, .. } = s {
-            let mut read = Vec::new();
-            screens::idents(expr, &mut read);
-            if read.contains(target) {
-                out.insert(target.clone());
-            }
-        }
-    }
-}
-
-/// Each state a statement list assigns, with what it may assign, and its `let`s.
-fn assigned(
-    clock: &Clock<'_>,
-    body: &[Stmt],
+/// Propagate assignments until kinds settle, then collect sends in the same lexical scopes.
+fn statements<'a>(
+    clock: &mut Clock<'a>,
+    body: &'a [Stmt],
     locals: &mut Vec<(String, Kinds)>,
-    out: &mut BTreeMap<String, Kinds>,
+    mut sent: Option<&mut Vec<(Span, String)>>,
 ) {
     let scope = locals.len();
     for s in body {
@@ -794,65 +795,15 @@ fn assigned(
                 locals.push((name.clone(), kinds));
             }
             Stmt::Assign { target, expr, .. } => {
-                *out.entry(target.clone()).or_default() |= clock.kinds(expr, locals, 4);
-            }
-            Stmt::If {
-                then, otherwise, ..
-            } => {
-                let (mut then, mut otherwise) = (then.as_slice(), otherwise.as_slice());
-                loop {
-                    assigned(clock, then, locals, out);
-                    if let [Stmt::If {
-                        then: nt,
-                        otherwise: no,
-                        ..
-                    }] = otherwise
-                    {
-                        then = nt.as_slice();
-                        otherwise = no.as_slice();
-                    } else {
-                        assigned(clock, otherwise, locals, out);
-                        break;
-                    }
+                if sent.is_none() {
+                    clock.add(target, clock.kinds(expr, locals, 4));
                 }
-            }
-            Stmt::Match {
-                subject,
-                some,
-                none,
-                ..
-            } => {
-                let kinds = clock.kinds(subject, locals, 4);
-                locals.push((some.0.clone(), kinds));
-                assigned(clock, &some.1, locals, out);
-                locals.pop();
-                assigned(clock, none, locals, out);
-            }
-            Stmt::Call { body, .. } => assigned(clock, body, locals, out),
-            Stmt::Command { .. } | Stmt::Send { .. } | Stmt::Refresh { .. } => {}
-            Stmt::Forget { .. } => {}
-        }
-    }
-    locals.truncate(scope);
-}
-
-/// Every argument a `send` gives a source that may be a mark.
-fn sent(
-    clock: &Clock<'_>,
-    body: &[Stmt],
-    locals: &mut Vec<(String, Kinds)>,
-    out: &mut Vec<(Span, String)>,
-) {
-    let scope = locals.len();
-    for s in body {
-        match s {
-            Stmt::Let { name, expr, .. } => {
-                let kinds = clock.kinds(expr, locals, 4);
-                locals.push((name.clone(), kinds));
             }
             Stmt::Send { source, args, .. } => {
-                for a in args.iter().filter(|a| clock.mark(a, locals, 4)) {
-                    out.push((a.span(), source.clone()));
+                if let Some(out) = sent.as_deref_mut() {
+                    for a in args.iter().filter(|a| clock.mark(a, locals, 4)) {
+                        out.push((a.span(), source.clone()));
+                    }
                 }
             }
             Stmt::If {
@@ -860,7 +811,7 @@ fn sent(
             } => {
                 let (mut then, mut otherwise) = (then.as_slice(), otherwise.as_slice());
                 loop {
-                    sent(clock, then, locals, out);
+                    statements(clock, then, locals, sent.as_deref_mut());
                     if let [Stmt::If {
                         then: nt,
                         otherwise: no,
@@ -870,7 +821,7 @@ fn sent(
                         then = nt.as_slice();
                         otherwise = no.as_slice();
                     } else {
-                        sent(clock, otherwise, locals, out);
+                        statements(clock, otherwise, locals, sent.as_deref_mut());
                         break;
                     }
                 }
@@ -883,12 +834,12 @@ fn sent(
             } => {
                 let kinds = clock.kinds(subject, locals, 4);
                 locals.push((some.0.clone(), kinds));
-                sent(clock, &some.1, locals, out);
+                statements(clock, &some.1, locals, sent.as_deref_mut());
                 locals.pop();
-                sent(clock, none, locals, out);
+                statements(clock, none, locals, sent.as_deref_mut());
             }
-            Stmt::Call { body, .. } => sent(clock, body, locals, out),
-            Stmt::Assign { .. } | Stmt::Command { .. } | Stmt::Refresh { .. } => {}
+            Stmt::Call { body, .. } => statements(clock, body, locals, sent.as_deref_mut()),
+            Stmt::Command { .. } | Stmt::Refresh { .. } => {}
             Stmt::Forget { .. } => {}
         }
     }
@@ -903,53 +854,66 @@ fn sent(
 /// laps of `0-5:0-41`). A span, one reading less another (or less an
 /// anchor the compiler cannot see, euxy's `transport.anchorAt`), is kept as
 /// it is.
-fn performance_now(root: &contract_syntax::Component, fns: &[FnDecl], out: &mut Vec<LowerError>) {
+fn performance_now(
+    root: &contract_syntax::Component,
+    fns: &[FnDecl],
+    out: &mut Vec<LowerError>,
+) -> usize {
     // Every state and derive starts unresolved (no kinds), so what reads one
     // waits for it: a derive of the origin read before it resolves gives
     // nothing, not a guess it keeps.
     let names = root.states.iter().chain(&root.derives);
     let mut clock = Clock {
         fns,
-        names: names.map(|b| (b.name.clone(), 0)).collect(),
+        names: names.map(|b| (b.name.as_str(), 0)).collect(),
+        changed: false,
     };
-    // What each grows to, round by round, from what is assigned to it, until
-    // nothing more is added: every step is monotone (`arith`), so the rounds
-    // end, at most five kinds a name. An assigned state's initial number is
-    // its placeholder (`state start = 0`), only a reading there counting,
-    // unless an assignment computes the state from itself, whose first run
-    // reads that number; one never assigned is its initial value.
+    // An assigned state's initial number is a placeholder unless an
+    // assignment itself reads it. Keep an initial reading in either case.
     let mut targets = BTreeMap::new();
-    let mut selfish = BTreeSet::new();
-    for a in &root.actions {
-        assigned(&clock, &a.body, &mut Vec::new(), &mut targets);
-        self_assigned(&a.body, &mut selfish);
-    }
-    let rounds = (clock.names.len() + 1) * ALL.len();
-    for _ in 0..rounds {
-        let mut names = clock.names.clone();
-        for s in &root.states {
-            let placeholder = targets.contains_key(&s.name) && !selfish.contains(&s.name);
-            let kept = if placeholder { TIME } else { !0 };
-            *names.entry(s.name.clone()).or_default() |= clock.kinds(&s.expr, &[], 4) & kept;
+    for stmt in root.actions.iter().flat_map(|a| Stmt::walk(&a.body)) {
+        if let Stmt::Assign { target, expr, .. } = stmt {
+            let reads_self = targets.entry(target.as_str()).or_insert(false);
+            *reads_self |= expr
+                .walk()
+                .any(|e| matches!(e, Expr::Ident(n, _) if n == target));
         }
-        for d in &root.derives {
-            *names.entry(d.name.clone()).or_default() |= clock.kinds(&d.expr, &[], 4);
+    }
+    // Kinds only grow (see `arith`), so using each result immediately
+    // reaches the same fixed point. Visit dependencies first so a chain
+    // propagates in one pass even when the source declares its users first.
+    let order = contract_analyze::derive_order(&root.derives);
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        clock.changed = false;
+        for s in &root.states {
+            let placeholder = targets.get(s.name.as_str()) == Some(&false);
+            let kept = if placeholder { TIME } else { !0 };
+            clock.add(&s.name, clock.kinds(&s.expr, &[], 4) & kept);
+        }
+        for &i in &order {
+            let d = &root.derives[i];
+            clock.add(&d.name, clock.kinds(&d.expr, &[], 4));
         }
         for a in &root.actions {
-            assigned(&clock, &a.body, &mut Vec::new(), &mut names);
+            statements(&mut clock, &a.body, &mut Vec::new(), None);
         }
-        if names == clock.names {
+        if !clock.changed {
             break;
         }
-        clock.names = names;
     }
     let mut found = Vec::new();
     for a in &root.actions {
-        sent(&clock, &a.body, &mut Vec::new(), &mut found);
+        statements(&mut clock, &a.body, &mut Vec::new(), Some(&mut found));
     }
     // A persisted state outlives the launch as a source's copy does (D5).
     for s in root.states.iter().filter(|s| root.persists(&s.name)) {
-        if clock.names.get(&s.name).is_some_and(|k| k & TIME != 0) {
+        if clock
+            .names
+            .get(s.name.as_str())
+            .is_some_and(|k| k & TIME != 0)
+        {
             out.push(LowerError {
                 id: "type-performance-now-persisted",
                 message: format!(
@@ -974,6 +938,7 @@ fn performance_now(root: &contract_syntax::Component, fns: &[FnDecl], out: &mut 
             span,
         });
     }
+    passes
 }
 
 /// What a colour property paints, for the role its repair names.
@@ -1471,6 +1436,24 @@ mod tests {
         let guard = Expr::Str(String::new(), Span::default());
         let context = (true, Some("back"), vec![&guard], vec![]);
         assert_eq!(warning_regions(element, &context), [Some(context), None]);
+    }
+
+    #[test]
+    fn derives_settle_in_one_pass_and_a_recheck_regardless_of_source_order() {
+        let src = "component App\n  state start = 0\n  derive a = start + 1\n  derive b = a + 1\n  derive c = b + 1\n  state kept = 0 persist\n  action save\n    kept = c + performanceNow()\n  view\n    button \"save\" press=save\n";
+        let file = contract_syntax::parse(src).unwrap();
+        let mut root = contract_types::check(&file, |_| false)
+            .unwrap()
+            .expanded
+            .root;
+        for _ in 0..2 {
+            let mut warnings = Vec::new();
+            let passes = performance_now(&root, &file.fns, &mut warnings);
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].id, "type-performance-now-persisted");
+            assert_eq!(passes, 2);
+            root.derives.reverse();
+        }
     }
 
     #[test]

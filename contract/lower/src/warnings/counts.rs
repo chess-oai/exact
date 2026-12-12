@@ -95,6 +95,8 @@ struct Counts<'a> {
     /// A component used twice is inlined twice: one line for its source.
     seen: BTreeSet<(u32, u32, u32, u32)>,
     out: Vec<LowerError>,
+    #[cfg(test)]
+    bindings: usize,
 }
 
 impl Counts<'_> {
@@ -102,21 +104,25 @@ impl Counts<'_> {
         matches!(infer(e, scope, self.shapes), Ok(Ty::Number))
     }
 
-    fn template(&mut self, parts: &[TemplatePart], span: Span, scope: &Scope) {
-        for (i, pair) in parts.windows(2).enumerate() {
+    fn candidates(parts: &[TemplatePart]) -> impl Iterator<Item = (&Expr, String, String)> {
+        parts.windows(2).enumerate().filter_map(|(i, pair)| {
             let [TemplatePart::Expr(x), TemplatePart::Text(text)] = pair else {
-                continue;
+                return None;
             };
             // `${done} of ${total} cards`: the noun counts a total, which is
             // rarely one.
             if i > 0
                 && matches!(&parts[i - 1], TemplatePart::Text(before) if before.ends_with(" of "))
             {
-                continue;
+                return None;
             }
-            let Some((many, one)) = plural_after(text) else {
-                continue;
-            };
+            let (many, one) = plural_after(text)?;
+            Some((x, many, one))
+        })
+    }
+
+    fn template(&mut self, parts: &[TemplatePart], span: Span, scope: &Scope) {
+        for (x, many, one) in Self::candidates(parts) {
             if !self.number(x, scope)
                 || !self
                     .seen
@@ -136,22 +142,35 @@ impl Counts<'_> {
 
     /// Every template in `e`, with what its choices and bindings say.
     fn expr(&mut self, e: &Expr, scope: &Scope, chosen: bool) {
+        // Most expanded expressions contain no count. Look for a noun once
+        // before inferring the types of nested match and let bindings.
+        if !chosen
+            && e.walk().any(|part| match part {
+                Expr::Template(parts, _) => Self::candidates(parts).next().is_some(),
+                _ => false,
+            })
+        {
+            self.visit(e, scope);
+        }
+    }
+
+    fn visit(&mut self, e: &Expr, scope: &Scope) {
         match e {
             Expr::Template(parts, span) => {
-                if !chosen {
-                    self.template(parts, *span, scope);
-                }
+                self.template(parts, *span, scope);
                 for p in parts {
                     if let TemplatePart::Expr(x) = p {
-                        self.expr(x, scope, chosen);
+                        self.visit(x, scope);
                     }
                 }
             }
             Expr::Ternary(cond, yes, no, _) => {
-                self.expr(cond, scope, chosen);
-                let chosen = chosen || on_one(cond);
-                self.expr(yes, scope, chosen);
-                self.expr(no, scope, chosen);
+                self.visit(cond, scope);
+                if on_one(cond) {
+                    return;
+                }
+                self.visit(yes, scope);
+                self.visit(no, scope);
             }
             Expr::Match {
                 subject,
@@ -160,24 +179,28 @@ impl Counts<'_> {
                 none,
                 ..
             } => {
-                self.expr(subject, scope, chosen);
+                self.visit(subject, scope);
+                #[cfg(test)]
+                {
+                    self.bindings += 1;
+                }
                 let bound = match infer(subject, scope, self.shapes) {
                     Ok(Ty::Option(t)) => *t,
                     _ => Ty::Unknown,
                 };
                 let mut inner = scope.clone();
                 inner.push_region(Some((var.clone(), Ref::Bound(0), bound)));
-                self.expr(some, &inner, chosen);
-                self.expr(none, scope, chosen);
+                self.visit(some, &inner);
+                self.visit(none, scope);
             }
             Expr::Let {
                 name, value, body, ..
             } => {
-                self.expr(value, scope, chosen);
+                self.visit(value, scope);
                 let mut inner = scope.clone();
                 let ty = infer(value, scope, self.shapes).unwrap_or(Ty::Unknown);
                 inner.push(vec![(name.clone(), Ref::Bound(0), ty)]);
-                self.expr(body, &inner, chosen);
+                self.visit(body, &inner);
             }
             Expr::Arrow { params, body, .. } => {
                 let mut inner = scope.clone();
@@ -187,11 +210,11 @@ impl Counts<'_> {
                         .map(|p| (p.clone(), Ref::Bound(0), Ty::Unknown))
                         .collect(),
                 );
-                self.expr(body, &inner, chosen);
+                self.visit(body, &inner);
             }
             _ => {
                 for x in e.operands() {
-                    self.expr(x, scope, chosen);
+                    self.visit(x, scope);
                 }
             }
         }
@@ -318,6 +341,8 @@ pub(super) fn count_plural(checking: &Checking<'_>) -> Vec<LowerError> {
         shapes,
         seen: BTreeSet::new(),
         out: Vec::new(),
+        #[cfg(test)]
+        bindings: 0,
     };
     let scope = view.scope();
     for f in checking.functions() {
@@ -366,4 +391,33 @@ pub(super) fn count_plural(checking: &Checking<'_>) -> Vec<LowerError> {
     let mut out = counts.out;
     out.sort_by_key(|e| (e.span.source_id, e.span.line, e.span.col));
     out
+}
+
+#[test]
+fn only_a_possible_plural_needs_the_match_binding() {
+    let source = r#"fn label(n: option<number>): string = match n { case some(v) => `${v} left`, case none => "" }
+fn votes(n: option<number>): string = match n { case some(v) => `${v} votes`, case none => "" }
+component App
+  view
+    text "ok"
+"#;
+    let file = contract_syntax::parse(source).unwrap();
+    let mut scope = Scope::default();
+    scope.push(vec![(
+        "n".into(),
+        Ref::Param(0),
+        Ty::Option(Box::new(Ty::Number)),
+    )]);
+    let mut counts = Counts {
+        shapes: &Shapes::default(),
+        seen: BTreeSet::new(),
+        out: Vec::new(),
+        bindings: 0,
+    };
+    for function in &file.fns {
+        counts.expr(&function.body, &scope, false);
+    }
+    assert_eq!(counts.out.len(), 1);
+    assert_eq!(counts.out[0].span.line, 2);
+    assert_eq!(counts.bindings, 1);
 }

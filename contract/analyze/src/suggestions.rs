@@ -1,6 +1,7 @@
 //! Code consistency for observed suggestions, not a proof (LLP 1151 D6, D9).
 
 mod values;
+pub use values::derive_order;
 
 use contract_syntax::{
     Component, Expanded, File, ModuleKind, Owner, PropertyDecl, PropertyForm, PropertyKind,

@@ -559,7 +559,7 @@ impl<'a> Facts<'a> {
 
 /// Dependency-first order over `derives` using an explicit stack so long
 /// linear chains never exhaust native stack space.
-fn derive_order(derives: &[Binding]) -> Vec<usize> {
+pub fn derive_order(derives: &[Binding]) -> Vec<usize> {
     fn free_reads<'a>(
         e: &'a Expr,
         index: &BTreeMap<&str, usize>,

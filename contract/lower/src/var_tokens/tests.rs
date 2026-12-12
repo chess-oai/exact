@@ -185,3 +185,25 @@ fn a_fallback_is_kept_for_the_warning() {
     assert_eq!(whole_var("color: var(--ink);"), None);
     assert_eq!(whole_var("var(--ink, #000) var(--paper)"), None);
 }
+
+#[test]
+fn plain_rows_keep_their_shared_operands_and_check_declarations() {
+    use contract_syntax::BinOp;
+    use std::sync::Arc;
+    let span = Span::default();
+    let part = Arc::new(Expr::Number(8.0, span));
+    let attr = |name: &str| Attr {
+        name: name.into(),
+        value: Expr::Binary(BinOp::Add, part.clone(), part.clone(), span),
+        span,
+        written: true,
+    };
+    let mut list = vec![attr("width"), attr("--gap")];
+    let mut out = Rewritten::default();
+    let mut written = Default::default();
+    let design = tokens(&["gap"]);
+    rows(&mut list, &design, &mut out, &mut written, None, true);
+    assert_eq!(out.refused.len(), 1);
+    assert_eq!(list[0].name, "width");
+    assert_eq!(Arc::strong_count(&part), 3);
+}

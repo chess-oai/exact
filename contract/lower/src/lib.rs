@@ -217,7 +217,7 @@ pub(crate) struct Lowerer<'a> {
     sites: Option<Sites>,
     text_styles: Option<&'a mut warnings::TextStyles>,
     pub types: &'a Types,
-    sharing: sharing::Sharing,
+    sharing: sharing::Sharing<'a>,
     pub root: &'a contract_syntax::Component,
     file: &'a File,
     checked: &'a Checked<'a>,

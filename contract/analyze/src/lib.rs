@@ -18,7 +18,7 @@ mod gates;
 mod properties;
 pub use properties::{check_properties, resolve_actions};
 mod suggestions;
-pub use suggestions::{check_suggestions, SuggestionCheck};
+pub use suggestions::{check_suggestions, derive_order, SuggestionCheck};
 mod rereads;
 mod sends;
 mod shortcuts;

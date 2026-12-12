@@ -755,7 +755,7 @@ pub(crate) struct DragRow {
 /// author's (LLP 1083 D5).
 pub(crate) fn unplaced(
     checked: &contract_types::Checked<'_>,
-    drag_rows: &mut BTreeMap<(Span, u32), DragRow>,
+    drag_rows: &mut Option<BTreeMap<(Span, u32), DragRow>>,
 ) -> Vec<LowerError> {
     fn walk(
         nodes: &[Node],
@@ -763,7 +763,7 @@ pub(crate) fn unplaced(
         styles: &[StyleDecl],
         c: &crate::keyframes::Context<'_>,
         out: &mut Vec<LowerError>,
-        drag_rows: &mut BTreeMap<(Span, u32), DragRow>,
+        drag_rows: &mut Option<BTreeMap<(Span, u32), DragRow>>,
     ) {
         for node in nodes {
             match node {
@@ -810,20 +810,22 @@ pub(crate) fn unplaced(
                     else {
                         unreachable!("row expansion keeps an element")
                     };
-                    // Reuse the expansion's row selection for drag diagnostics,
-                    // including named swipe content inside wrappers and arms.
-                    let (sheet, own) = crate::grouped::split(attrs);
-                    let own = own.as_deref().unwrap_or(attrs);
-                    let facts = drag_rows.entry((*span, *instance)).or_default();
-                    facts.box_sizing |= (at == At::Section && !row)
-                        || sheet
-                            .iter()
-                            .chain(own.iter().filter(|a| a.written == crate::IMPLIED))
-                            .any(|a| a.name == "box-sizing");
-                    let all = drawn(attrs, styles, c);
-                    facts.disabled = last(&all, "disabled");
-                    let list = (tag == "list").then_some(all);
-                    if let Some(all) = &list {
+                    let all =
+                        (tag == "list" || drag_rows.is_some()).then(|| drawn(attrs, styles, c));
+                    let all = all.as_deref().unwrap_or_default();
+                    if let Some(drag_rows) = drag_rows {
+                        // Expansion includes named swipe content inside wrappers and arms.
+                        let (sheet, own) = crate::grouped::split(attrs);
+                        let own = own.as_deref().unwrap_or(attrs);
+                        let facts = drag_rows.entry((*span, *instance)).or_default();
+                        facts.box_sizing |= (at == At::Section && !row)
+                            || sheet
+                                .iter()
+                                .chain(own.iter().filter(|a| a.written == crate::IMPLIED))
+                                .any(|a| a.name == "box-sizing");
+                        facts.disabled = last(all, "disabled");
+                    }
+                    if tag == "list" {
                         section_list(all, children, *span, out);
                     }
                     let destructive = attrs
@@ -838,9 +840,8 @@ pub(crate) fn unplaced(
                             span: *span,
                         });
                     }
-                    let inside = at.inside(tag, list.as_deref().unwrap_or(&[]), children);
                     let w = Walk {
-                        at: inside,
+                        at: at.inside(tag, all, children),
                         repeated: false,
                         advise,
                     };

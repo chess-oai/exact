@@ -26,7 +26,6 @@ struct AdmissionAt<'a> {
     owner_scope: &'a Scope,
     reader_expr: &'a Expr,
     candidate_expr: &'a Expr,
-    cached_depth: Option<usize>,
 }
 
 fn ancestors(parents: &[Option<u32>], instance: u32) -> impl Iterator<Item = u32> + '_ {
@@ -60,17 +59,16 @@ fn admitted_cut(site: AdmissionAt<'_>) -> Option<u32> {
         site.owner_scope,
         cut,
         &mut Vec::new(),
-    ) || site
-        .cached_depth
-        .is_some_and(|depth| site.active_depth + depth > MAX_SHARED_DEPTH)
-    {
+    ) {
         return None;
     }
+    #[cfg(test)]
+    tests::ADMISSIONS.set(tests::ADMISSIONS.get() + 1);
     Some(cut)
 }
 
-pub(super) struct Sharing {
-    thunks: Vec<Thunk>,
+pub(super) struct Sharing<'a> {
+    thunks: &'a [Thunk],
     by_span: BTreeMap<Span, BTreeMap<u32, Vec<usize>>>,
     /// Cached child derives keyed by `(action_expr.span(), instance) -> Vec<(thunk_idx, canonical_idx)>`.
     by_action_span: BTreeMap<Span, BTreeMap<u32, Vec<(usize, usize)>>>,
@@ -81,16 +79,16 @@ pub(super) struct Sharing {
     pub arm: Option<ArmsId>,
     pub instance: u32,
     pub in_action: bool,
-    regions: BTreeMap<u32, u32>,
+    regions: &'a BTreeMap<u32, u32>,
     parents: Vec<Option<u32>>,
 }
 
-impl Sharing {
+impl<'a> Sharing<'a> {
     pub(super) fn region_instance(&self, tag: u32, inherited: u32) -> u32 {
         self.regions.get(&tag).copied().unwrap_or(inherited)
     }
 
-    pub fn new(ex: &contract_syntax::Expanded) -> Self {
+    pub fn new(ex: &'a contract_syntax::Expanded) -> Self {
         let thunks = &ex.thunks;
         let mut by_span = BTreeMap::<_, BTreeMap<_, Vec<usize>>>::new();
         let mut by_action_span = BTreeMap::<_, BTreeMap<_, Vec<(usize, usize)>>>::new();
@@ -134,7 +132,7 @@ impl Sharing {
             }
         }
         Self {
-            thunks: thunks.to_vec(),
+            thunks,
             by_span,
             by_action_span,
             rows: vec![None; thunks.len()],
@@ -144,7 +142,7 @@ impl Sharing {
             arm: None,
             instance: 0,
             in_action: false,
-            regions: ex.region_instances.clone(),
+            regions: &ex.region_instances,
             parents: ex.instances.iter().map(|i| i.group.or(i.parent)).collect(),
         }
     }
@@ -218,7 +216,6 @@ impl Lowerer<'_> {
                     owner_scope: own_scope,
                     reader_expr: e,
                     candidate_expr: &self.sharing.thunks[i].expr,
-                    cached_depth: None,
                 })?;
                 Some((i, owner, own_scope))
             });
@@ -226,23 +223,8 @@ impl Lowerer<'_> {
             return Ok(None);
         };
         if let Some((row, ty, depth)) = &self.sharing.rows[i] {
-            if admitted_cut(AdmissionAt {
-                plan: self.b.plan(),
-                parents: &self.sharing.parents,
-                active_depth: self.sharing.active.len(),
-                candidate_active: false,
-                reader_instance: self.sharing.instance,
-                candidate_instance: self.sharing.thunks[i].instance,
-                reader_arm: self.sharing.arm,
-                owner_arm: owner,
-                reader_scope: scope,
-                owner_scope: own_scope,
-                reader_expr: e,
-                candidate_expr: &self.sharing.thunks[i].expr,
-                cached_depth: Some(*depth),
-            })
-            .is_none()
-            {
+            // Only the body depth remains to check after selecting the first match.
+            if self.sharing.active.len() + *depth > MAX_SHARED_DEPTH {
                 return Ok(None);
             }
             if let Some(parent) = self.sharing.body_depths.last_mut() {
@@ -285,7 +267,7 @@ impl Lowerer<'_> {
             if !no_local_shadow(e, scope, &mut Vec::new()) {
                 return None;
             }
-            Some((canonical, owner, own_scope.clone()))
+            Some((canonical, owner, own_scope))
         });
         let Some((canonical, owner, own_scope)) = found else {
             return Ok(None);
@@ -296,6 +278,7 @@ impl Lowerer<'_> {
             }
             return Ok(Some((*row, ty.clone())));
         }
+        let own_scope = own_scope.clone();
         self.emit_shared_row(canonical, owner, &own_scope)
     }
 
@@ -305,7 +288,7 @@ impl Lowerer<'_> {
         owner: Option<ArmsId>,
         own_scope: &Scope,
     ) -> Result<Option<(DerivesId, Ty)>, LowerError> {
-        let thunk = self.sharing.thunks[i].clone();
+        let thunk = &self.sharing.thunks[i];
         let (arm, instance, in_action) = (
             self.sharing.arm,
             self.sharing.instance,
@@ -334,7 +317,7 @@ impl Lowerer<'_> {
         }
         if let Some(sites) = &mut self.sites {
             sites.derives.push(crate::sites::Declared {
-                name: thunk.name,
+                name: thunk.name.clone(),
                 span: thunk.span,
                 instance: thunk.instance,
                 component: None,
@@ -576,8 +559,13 @@ component Child
         assert!(derives[0].starts_with("@argument:shown#"), "{derives:?}");
     }
 
+    thread_local! {
+        pub(super) static ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn child_derives_stay_shared_in_for_keys() {
+        ADMISSIONS.set(0);
         let plan = lower(
             r#"component App
   state names = ["a", "b"]
@@ -606,6 +594,8 @@ component Child
                 .position(|row| plan.str(row.name).contains(name))
                 .unwrap() as u32
         };
+        // The text and each of the three keys need one successful scope check apiece.
+        assert_eq!(ADMISSIONS.get(), 4);
         let prefix = row("prefix");
         let key_only = row("keyOnly");
         let keys = plan
@@ -630,6 +620,16 @@ component Child
         assert!(opcodes(plan.code(plan.derives[key_only as usize].body))
             .iter()
             .any(|(op, _)| *op == Opcode::Call));
+    }
+
+    #[test]
+    fn sharing_indexes_the_original_instance_expressions() {
+        let source = include_str!("../../corpus/derive-form/stateless.contract");
+        let file = contract_syntax::parse(source).unwrap();
+        let expanded = contract_syntax::inline::expand(&file).unwrap();
+        let sharing = super::Sharing::new(&expanded);
+        assert!(!expanded.thunks.is_empty());
+        assert_eq!(sharing.thunks.as_ptr(), expanded.thunks.as_ptr());
     }
 
     #[test]
@@ -676,6 +676,32 @@ component Label
             let node = runner.kernel().node_by_key(key).unwrap();
             assert_eq!(node.props.str(exact_kernel::PropId::Text), Some(expected));
         }
+    }
+
+    #[test]
+    fn cached_body_at_the_depth_limit_stays_inline_in_its_next_reader() {
+        let mut source = String::from(
+            "component App\n  state seed = 1\n  view\n    Child(n=seed)\n\
+             component Child\n  props\n    n: number\n  derive d0 = n + 1\n",
+        );
+        for i in 1..=48 {
+            source.push_str(&format!("  derive d{i} = d{} + 1\n", i - 1));
+        }
+        source.push_str("  view\n    column\n      text `${d47}`\n      text `${d48}`\n");
+        let plan = lower(&source);
+        let additions = |name: &str| {
+            let row = plan
+                .derives
+                .iter()
+                .find(|d| plan.str(d.name).contains(name))
+                .unwrap();
+            opcodes(plan.code(row.body))
+                .iter()
+                .filter(|(op, _)| *op == Opcode::Add)
+                .count()
+        };
+        // One call fits at depth 47. At depth 48 the caller must inline one addition.
+        assert_eq!((additions("d47"), additions("d48")), (1, 2));
     }
 
     #[test]
@@ -728,7 +754,6 @@ component Label
             owner_scope: &owner_scope,
             reader_expr: &expression,
             candidate_expr: &expression,
-            cached_depth: Some(47),
         };
 
         assert_eq!(admitted_cut(admitted), Some(1));
@@ -805,15 +830,7 @@ component Label
         );
         assert_eq!(
             admitted_cut(AdmissionAt {
-                cached_depth: Some(48),
-                ..admitted
-            }),
-            None
-        );
-        assert_eq!(
-            admitted_cut(AdmissionAt {
                 active_depth: 48,
-                cached_depth: None,
                 ..admitted
             }),
             None

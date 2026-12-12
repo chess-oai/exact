@@ -16,15 +16,6 @@ pub(super) fn check(
     list_rows: &BTreeMap<(Span, u32), DragRow>,
     out: &mut Vec<LowerError>,
 ) {
-    if !view.walk().any(|node| {
-        node.element().is_some_and(|(_, _, attrs)| {
-            attrs
-                .iter()
-                .any(|a| matches!(a.name.as_str(), "heightDragFor" | "transformDragFor"))
-        })
-    }) {
-        return;
-    }
     let mut seen = BTreeSet::new();
     let mut height_seen = BTreeSet::new();
     let mut path = Vec::new();
