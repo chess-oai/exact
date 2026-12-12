@@ -295,6 +295,49 @@ export function iosTabBar(nodes) {
   return bar;
 }
 
+/** BottomToolbarIOS.swift lifts every eligible row, even when UIKit draws only the first row's items. */
+export function iosBottomToolbar(nodes) {
+  const children = n => (n.children ?? []).map(id => nodes.get(id)).filter(Boolean);
+  const rows = [...nodes.values()].filter(n => n.props?.toolbarPlacement === 'bottom' && n.props.accessibilityRole === 'toolbar'
+    && n.style?.display?.value !== 'none' && (n.style?.visibility?.value ?? 'visible') === 'visible');
+  const projected = new Set();
+  if (!rows.length) return projected;
+  const childIds = new Set([...nodes.values()].flatMap(n => n.children ?? []));
+  const root = [...nodes.values()].find(n => n.type !== 'Head' && !childIds.has(n.id));
+  if (root?.props?.navigationBack == null) return projected;
+
+  // The kernel's first tablist naming a panel owns the route stacks. Both must be outside routes.
+  const owned = [], walk = n => {
+    owned.push(n);
+    if (n.props?.navigationKey == null) children(n).forEach(walk);
+  };
+  children(root).forEach(walk);
+  const panels = owned.filter(n => n.props?.accessibilityRole === 'tabpanel');
+  let owners = [root];
+  for (const list of owned.filter(n => n.props?.accessibilityRole === 'tablist')) {
+    const named = children(list).flatMap(tab => {
+      const name = tab.props?.accessibilityControls;
+      if (!name || tab.props.accessibilityRole !== 'tab') return [];
+      const panel = panels.find(p => p.props.id === name);
+      return panel ? [panel] : [];
+    });
+    if (named.length) { owners = named; break; }
+  }
+  const key = root.props.navigationKey ?? '';
+  const stacks = owners.map(owner => children(owner).filter(n => n.props?.navigationKey != null));
+  const stack = stacks.find(routes => routes.some(n => n.props.navigationKey === key));
+  if (!stack) return projected;
+  const active = stack.findIndex(n => n.props.navigationKey === key);
+  const routeChildren = new Set(stack.slice(0, active + 1).flatMap(n => n.children ?? []));
+  const add = n => {
+    if (n.props?.popover != null || n.props?.semanticTag === 'dialog') return;
+    projected.add(n.id);
+    children(n).forEach(add);
+  };
+  rows.filter(n => routeChildren.has(n.id)).forEach(add);
+  return projected;
+}
+
 const WRAP = 'wrap the row: flex-wrap="wrap" with a flex-basis in rem on its items (docs/recipes/responsive-columns.md)';
 /** The remedy for a finding at the largest size: never a smaller or fixed font. A text in a list's row (`inRow`) is cut by
  * the row, which wrapping the row does not change: at the accessibility sizes UIKit's cells wrap a label and grow taller,

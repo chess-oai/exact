@@ -112,6 +112,7 @@ const PROPS = [['aria-live', 'accessibilityLive'], ['role', 'accessibilityRole']
   ['data-datatransfertype', 'dataTransferType'], ['data-datatransferdata', 'dataTransferData'],
   ['data-dropaccept', 'dropAccept'], ['data-dropreject', 'dropReject'], ['data-springload', 'springload'],
   ['navigationKey', 'navigationKey'], ['navigationBack', 'navigationBack'], ['data-navigationbar', 'navigationBar'],
+  ['data-toolbarplacement', 'toolbarPlacement'],
   ['navigationPresentation', 'navigationPresentation'], ['type', 'type'], ['popover', 'popover'],
   ['popovertarget', 'popovertarget'], ['popovertargetaction', 'popovertargetaction'], ['commandfor', 'commandfor'], ['command', 'command'],
 ];
@@ -238,6 +239,10 @@ export function install(exact, { passive = false } = {}) {
     if (el.hasAttribute('autofocus') || el.dataset.autofocus === 'true') props.autofocus = true; else if (el.dataset.autofocus === 'false') props.autofocus = false;
     const n = { id: id(el), type: type(el), depth, props };
     if (el.dataset.exactSaid?.split(' ').includes('appearance')) n.style = { appearance: { value: getComputedStyle(el).appearance, source: 'authored' } };
+    if (props.toolbarPlacement === 'bottom' && props.accessibilityRole === 'toolbar') {
+      const { display, visibility } = getComputedStyle(el);
+      n.style = { ...n.style, display: { value: display }, visibility: { value: visibility } };
+    }
     if (el.dataset.exactOn) n.handlers = el.dataset.exactOn.split(' ');
     if (document.activeElement === el) n.focused = true;
     const isPopover = el.hasAttribute('popover') && !el.hasAttribute('data-exact-route-popover');

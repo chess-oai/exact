@@ -1089,6 +1089,33 @@ test("a head's place is no child to the sheet, and the agent's Head node with no
     place: [8, 1], first: true, title: 'two' });
 }));
 
+engineTest.chromium('the agent tree reports bottom toolbar placement and computed visibility', () => fixture(async page => {
+  const rows = await page.evaluate(async () => {
+    const rt = await import('/host/web-js/rt.js'), { install } = await import('/host/web-js/agent.js');
+    rt.clock.agent = true;
+    rt.mount(root => {
+      const wrapper = rt.h(root, 'div', 0, {}, 0);
+      wrapper.style.visibility = 'hidden';
+      const row = { role: 'toolbar', 'data-toolbarplacement': 'bottom' };
+      rt.h(wrapper, 'div', 0, { ...row, 'data-testid': 'hidden' }, 0);
+      const shown = rt.h(wrapper, 'div', 0, { ...row, 'data-testid': 'shown' }, 0);
+      shown.style.visibility = 'visible';
+      const absent = rt.h(wrapper, 'div', 0, { ...row, 'data-testid': 'absent' }, 0);
+      absent.style.display = 'none';
+    });
+    const exact = globalThis.exact;
+    Object.assign(exact, { clock: rt.clock, After: rt.After, views: rt.Views, viewId: rt.viewId,
+      resources: rt.Resources, mutations: rt.Mutations, state: [[], [], []] });
+    install(exact);
+    const { nodes } = await exact.agentSettled({ op: 'tree' });
+    return nodes.filter(n => n.props.testId).map(({ props, style }) =>
+      [props.testId, props.toolbarPlacement, style?.display?.value, style?.visibility?.value]);
+  });
+  expect(rows).toEqual([
+    ['hidden', 'bottom', 'block', 'hidden'], ['shown', 'bottom', 'block', 'visible'], ['absent', 'bottom', 'none', 'hidden'],
+  ]);
+}));
+
 test('keyed reveal refusals are observable on a page without virtualized lists', () => fixture(async page => {
   const result = await page.evaluate(async () => {
     const rt = await import('/host/web-js/rt.js'), { install } = await import('/host/web-js/agent.js');

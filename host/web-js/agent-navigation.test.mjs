@@ -199,6 +199,29 @@ for (const [name, bar, kept, nested] of [['the root tab bar', '', false], ['an a
   expect(large.lines.some(l => l.includes('body-home'))).toBe(true);
 }), 120_000);
 
+test('largest-text comparison: a route bottom toolbar on an iOS app', () => onPhone(`component BottomToolbarAgent
+  view
+    main navigationKey="home" navigationBack="back" width="100%" height="100%"
+      column navigationKey="home" position="absolute" inset=0
+        text "BodyOverflow" width=60 testId="body-home"
+        row role="toolbar" toolbarPlacement="bottom" testId="tools"
+          button "Configuration" width=60 testId="tool-action"
+`, async (browser) => {
+  await browser.prefer({ 'root-font-size': 53 });
+  const nodes = (await browser.op({ op: 'tree' })).nodes;
+  const tools = nodes.find(n => n.props?.testId === 'tools');
+  expect(tools?.props?.toolbarPlacement).toBe('bottom');
+  expect(tools?.style?.display?.value).not.toBe('none');
+  expect(tools?.style?.visibility?.value).toBe('visible');
+  const forIos = await largestText(browser, 'toolbar-ios', { manifest: { host: { ios: {}, web: {} } } });
+  expect(forIos.error).toBeUndefined();
+  expect(forIos.lines.some(l => l.includes('tool-action')), forIos.lines.join('\n')).toBe(false);
+  expect(forIos.lines.some(l => l.includes('body-home')), forIos.lines.join('\n')).toBe(true);
+  const forWebOnly = await largestText(browser, 'toolbar-web', { manifest: { host: { web: {} } } });
+  expect(forWebOnly.error).toBeUndefined();
+  expect(forWebOnly.lines.some(l => l.includes('tool-action')), forWebOnly.lines.join('\n')).toBe(true);
+}), 120_000);
+
 test('a route bottom toolbar uses ordinary row layout', async () => {
   async function frames(placement, size) {
     let rects;

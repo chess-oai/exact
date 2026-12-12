@@ -207,6 +207,10 @@ function tree(request) {
     if (el?.dataset?.exactSaid?.split(' ').includes('appearance')) {
       node.style = { appearance: { value: getComputedStyle(el).appearance, source: 'authored' } };
     }
+    if (node.props?.toolbarPlacement === 'bottom' && node.props?.accessibilityRole === 'toolbar' && el) {
+      const { display, visibility } = getComputedStyle(el);
+      node.style = { ...node.style, display: { value: display }, visibility: { value: visibility } };
+    }
     node.focused = el === document.activeElement;
     const isPopover = !!el?.hasAttribute?.("popover") && !el.hasAttribute("data-exact-route-popover");
     const isDialog = el?.localName === "dialog";

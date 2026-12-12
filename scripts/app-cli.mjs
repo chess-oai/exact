@@ -49,7 +49,7 @@ function isFile(path) {
   try { return statSync(path).isFile(); }
   catch { return false; }
 }
-const manifestTargets = (m) => new Set([m?.host, m?.deploy?.store, m?.deploy?.binaries].flatMap((t) => Object.keys(t ?? {})));
+export const manifestTargets = (m) => new Set([m?.host, m?.deploy?.store, m?.deploy?.binaries].flatMap((t) => Object.keys(t ?? {})));
 /** Whether the web ships the app: its manifest names the web or no platform at all, as `shippedHost` reads it, or
  *  `dir` holds an authored web crate (`web/Cargo.toml`). A native crate leaves the default in place: deploy ships no
  *  stream for a platform the manifest does not name (`nativePlatforms`), and a `linux/` crate may hold only the web
