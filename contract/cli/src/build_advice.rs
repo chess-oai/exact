@@ -59,6 +59,41 @@ pub struct WebJsDetails {
     pub entries: Option<Result<std::collections::BTreeMap<String, snapshot::Entry>, String>>,
 }
 
+impl WebJsCapture {
+    pub(super) fn capture_entries(&mut self, path: &Path, file: File, sources: &sources::Sources) {
+        let Some(app) = self.entry_app.as_deref() else {
+            return;
+        };
+        let (Ok(root), Ok(entry)) = (app.canonicalize(), path.canonicalize()) else {
+            return;
+        };
+        if root.join("app.contract") != entry {
+            return;
+        }
+        let Ok(manifest) = crate::Manifest::read(app) else {
+            return;
+        };
+        if !snapshot::has_entries(&manifest) {
+            return;
+        }
+        let mut paths = sources.paths().to_vec();
+        if let Some(first) = paths.first_mut() {
+            *first = entry;
+        }
+        self.entries = Some(
+            snapshot::compile_entries_loaded(app, &manifest, Some((file, paths))).map_err(
+                |errors| {
+                    errors
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+            ),
+        );
+    }
+}
+
 /// Compile a web JS entry, capturing its source graph and snapshot entries from
 /// the same source load so `exact-web-js` avoids re-loading the source graph.
 pub fn compile_web_js_details(
@@ -74,6 +109,7 @@ pub fn compile_web_js_details(
         want_graph,
         entry_app: entry_app.map(Path::to_path_buf),
         graph: None,
+        images: None,
         entries: None,
     };
     let compiled = compile_path_all_warned_with(
@@ -319,15 +355,16 @@ pub fn compile_path_advised(
         path,
         &root,
         &manifest,
-        file,
-        sources,
+        &file,
+        &sources,
         mapped,
         false,
         profile,
         Some((&selection, &mut warnings)),
         None,
         &mut refused,
-    );
+    )
+    .map(|(plan, sites)| (plan, sites.map(|s| crate::SourceMap::new(s, sources))));
     let compiled = match (watch_errors.is_empty(), compiled) {
         (true, res) => res,
         (false, Ok(_)) => Err(watch_errors),
@@ -477,17 +514,24 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("leaf.contract"),
-            "component Leaf\n  view\n    text \"hi\"\n",
+            "component Leaf\n  props\n    icon: string\n  view\n    image icon\n",
         )
         .unwrap();
         let path = dir.join("app.contract");
         std::fs::write(
             &path,
-            "use Leaf from \"./leaf.contract\"\ncomponent App\n  view\n    Leaf()\n",
+            "use Leaf from \"./leaf.contract\"\ncomponent App\n  view\n    column\n      Leaf(icon=\"assets/badge.svg\")\n      if false\n        Leaf(icon=\"assets/later.svg\")\n",
         )
         .unwrap();
 
         sources::LOADS.with(|loads| loads.set(0));
+        std::fs::create_dir(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("assets/badge.svg"),
+            r#"<svg viewBox="0 0 10 10"/>"#,
+        )
+        .unwrap();
+        sources::IMAGE_SCANS.with(|count| count.set(0));
         let details = compile_web_js_details(&path, Some(&*dir), None, true, true, Some(&*dir));
         assert_eq!(sources::LOADS.with(|loads| loads.get()), 1);
         assert!(details.compiled.0.is_ok());
@@ -498,5 +542,26 @@ mod tests {
         assert_eq!(captured.consulted, standalone.consulted);
         assert_eq!(captured.looked_for, standalone.looked_for);
         assert_eq!(captured.listed, standalone.listed);
+        assert!(captured
+            .sources
+            .iter()
+            .any(|s| s.path.ends_with("assets/badge.svg")));
+        assert!(captured
+            .consulted
+            .iter()
+            .any(|p| p.ends_with("assets/later.svg")));
+        assert_eq!(sources::IMAGE_SCANS.with(|count| count.get()), 0);
+
+        // A refused edit must keep watching the same assets for the next save.
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("if false", "if 42");
+        std::fs::write(&path, text).unwrap();
+        let refused = compile_web_js_details(&path, Some(&*dir), None, true, true, None);
+        assert!(refused.compiled.0.is_err());
+        let graph = refused.graph.unwrap();
+        assert_eq!(graph.sources, captured.sources);
+        assert_eq!(graph.consulted, captured.consulted);
+        assert_eq!(sources::IMAGE_SCANS.with(|count| count.get()), 1);
     }
 }

@@ -70,6 +70,7 @@ pub struct Session {
     source_map: bool,
     /// Polled until it stops; a static build is polled once.
     resident: bool,
+    kept: Option<contract::Kept>,
     /// The published plan's structure digest and the design the builds run
     /// (the plan's, or the last batch's).
     design: Option<(String, Vec<exact_runner::design::Token>)>,
@@ -426,6 +427,7 @@ impl Session {
             failed: false,
             source_map: true,
             resident: true,
+            kept: None,
             design: None,
             shape: String::new(),
             design_source: None,
@@ -545,12 +547,12 @@ impl Session {
     ) -> Result<Option<Built>, String> {
         // The design file's bytes, before the compile reads them and after:
         // the same, they are the ones it read.
-        let design_bytes = || {
+        let design_bytes = |source: &Path| {
             use sha2::Digest;
-            let bytes = std::fs::read(contract::design_path(&self.source)?).ok()?;
+            let bytes = std::fs::read(contract::design_path(source)?).ok()?;
             Some(format!("{:x}", sha2::Sha256::digest(bytes)))
         };
-        let design_before = design_bytes();
+        let design_before = design_bytes(&self.source);
         let (made, watched) = match pre_stamped {
             Some(stamped) => {
                 let state = Rc::new(RefCell::new(Observed::new(self.source.clone(), stamped)));
@@ -564,7 +566,13 @@ impl Session {
                         };
                         shared.borrow_mut().record(path, read, &app_owned);
                     },
-                    || self.compile_and_bake::<D>(src),
+                    || {
+                        // Prime the first design and keep it through design edits.
+                        // Don't copy or pin the program while editing Contract.
+                        let keep =
+                            design_before.is_some() && (self.published.is_none() || design_only);
+                        self.compile_and_bake::<D>(src, keep)
+                    },
                 );
                 // Checked before the session writes anything: a plan written beside
                 // an input moves the directory that input is looked for in.
@@ -574,7 +582,7 @@ impl Session {
                     .finish(app);
                 (made, watched)
             }
-            None => (self.compile_and_bake::<D>(src), Vec::new()),
+            None => (self.compile_and_bake::<D>(src, false), Vec::new()),
         };
         self.uses = watched;
         let (baked, map, compile_ms, bake_ms) = made?;
@@ -630,7 +638,8 @@ impl Session {
             self.scrub = None;
         }
         self.design = Some((structure, tokens));
-        self.design_source = design_before.filter(|b| design_bytes().as_ref() == Some(b));
+        self.design_source =
+            design_before.filter(|b| design_bytes(&self.source).as_ref() == Some(b));
         self.shape = shape;
         Ok(Some(Built {
             bytes,
@@ -645,8 +654,9 @@ impl Session {
     /// The plan compiled from `src`, the root's bytes, and baked; its map;
     /// and the milliseconds each step took.
     fn compile_and_bake<D: DataSource + Default>(
-        &self,
+        &mut self,
         src: &str,
+        keep: bool,
     ) -> Result<(exact_plan::Plan, Option<contract::SourceMap>, f64, f64), String> {
         let t = Instant::now();
         // Compile exactly the snapshot `poll` compared with `last`. Reading
@@ -654,14 +664,19 @@ impl Session {
         // then suppress its final bytes as already seen.
         // Every independent refusal, one after another as `contract build`
         // prints them: the page's overlay shows them all.
-        let (plan, map) = contract::compile_path_source_all(&self.source, src, self.source_map)
-            .map_err(|errors| {
-                errors
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })?;
+        let (plan, map) = if keep {
+            contract::Kept::compile(&mut self.kept, &self.source, src, self.source_map)
+        } else {
+            self.kept = None;
+            contract::compile_path_source_all(&self.source, src, self.source_map)
+        }
+        .map_err(|errors| {
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
         let compile_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
         let baked = contract::bake(plan, D::default()).map_err(|e| {

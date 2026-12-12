@@ -847,6 +847,7 @@ pub(crate) struct WebJsCapture {
     pub(crate) want_graph: bool,
     pub(crate) entry_app: Option<PathBuf>,
     pub(crate) graph: Option<SourceGraph>,
+    pub(crate) images: Option<Vec<String>>,
     pub(crate) entries: Option<Result<std::collections::BTreeMap<String, snapshot::Entry>, String>>,
 }
 
@@ -866,7 +867,7 @@ fn compile_path_warned(
     target: Option<&str>,
     warned: Option<&mut Vec<CompileError>>,
     frame: Option<&Path>,
-    capture: Option<CompileCapture<'_>>,
+    mut capture: Option<CompileCapture<'_>>,
     app_dir: Option<&Path>,
 ) -> Result<(Plan, Option<SourceMap>), Vec<CompileError>> {
     let app_root = app_root(path)?;
@@ -884,48 +885,9 @@ fn compile_path_warned(
         frame,
     );
     let mut own = Vec::new();
-    let mut web_capture = None;
-    let capture = match capture {
-        Some(CompileCapture::WebJs(slot)) => {
-            web_capture = Some(slot);
-            None
-        }
-        other => other,
-    };
-    let mut entry_loaded: Option<(PathBuf, File, Vec<PathBuf>)> = None;
     let compiled = loaded.and_then(|(file, sources)| {
-        let watch = match capture {
-            Some(CompileCapture::Swift(output)) => {
-                *output = forma_gen::swift_names(&file);
-                None
-            }
-            Some(CompileCapture::Watch(output)) if refused.errors.is_empty() => Some(output),
-            _ => None,
-        };
-        if let Some(slot) = web_capture.as_deref_mut() {
-            if slot.want_graph {
-                slot.graph = Some(sources::graph_from_loaded(path, &app_root, &file, &sources));
-            }
-            if frame.is_none() && refused.errors.is_empty() {
-                if let Some(app_dir) = slot.entry_app.as_deref() {
-                    let same_entry = app_dir
-                        .canonicalize()
-                        .ok()
-                        .zip(path.canonicalize().ok())
-                        .is_some_and(|(a, p)| a.join("app.contract") == p);
-                    if same_entry
-                        && Manifest::read(app_dir).is_ok_and(|m| snapshot::has_entries(&m))
-                    {
-                        let mut paths = sources.paths().to_vec();
-                        if let Some(first) = paths.first_mut() {
-                            if let Ok(canon) = path.canonicalize() {
-                                *first = canon;
-                            }
-                        }
-                        entry_loaded = Some((app_dir.to_path_buf(), file.clone(), paths));
-                    }
-                }
-            }
+        if let Some(CompileCapture::Swift(output)) = &mut capture {
+            **output = forma_gen::swift_names(&file);
         }
         let selection = warned.as_ref().map(|_| {
             manifest.warning_selection(
@@ -936,36 +898,35 @@ fn compile_path_warned(
             )
         });
         let warned = selection.as_ref().map(|selection| (selection, &mut own));
-        compile_loaded(
+        let compiled = compile_loaded(
             path,
             &app_root,
             &manifest,
-            file,
-            sources,
+            &file,
+            &sources,
             mapped,
             surfaces,
             profile,
             warned,
-            watch,
+            capture.as_mut().filter(|_| refused.errors.is_empty()),
             &mut refused,
-        )
-    });
-    if compiled.is_ok() && refused.errors.is_empty() {
-        if let (Some(slot), Some((app_dir, file, paths))) = (web_capture, entry_loaded) {
-            let compiled_entries = Manifest::read(&app_dir).and_then(|m| {
-                snapshot::compile_entries_loaded(&app_dir, &m, Some((file, paths))).map_err(
-                    |errors| {
-                        errors
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    },
-                )
-            });
-            slot.entries = Some(compiled_entries);
+        );
+        if let Some(CompileCapture::WebJs(slot)) = capture {
+            if slot.want_graph {
+                slot.graph = Some(sources::graph_from_loaded(
+                    path,
+                    &app_root,
+                    &file,
+                    &sources,
+                    slot.images.take(),
+                ));
+            }
+            if frame.is_none() && compiled.is_ok() && refused.errors.is_empty() {
+                slot.capture_entries(path, file, &sources);
+            }
         }
-    }
+        compiled.map(|(plan, sites)| (plan, sites.map(|s| SourceMap::new(s, sources))))
+    });
     // A warning about a program some of which was refused may be about what
     // is missing: none is said until the syntax is whole.
     if let Some(warned) = warned.filter(|_| refused.errors.is_empty()) {
@@ -979,25 +940,25 @@ fn compile_loaded(
     path: &Path,
     app_root: &Path,
     manifest: &reach::ManifestScope,
-    file: File,
-    sources: sources::Sources,
+    file: &File,
+    sources: &sources::Sources,
     mapped: impl Into<SourceOutput>,
     surfaces: bool,
     profile: Profile,
     warned: Option<(&contract_lower::WarningSelection, &mut Vec<CompileError>)>,
-    watch: Option<rerun::WatchOutput>,
+    watch: Option<&mut CompileCapture<'_>>,
     refused: &mut sources::Refused,
-) -> Result<(Plan, Option<SourceMap>), Vec<CompileError>> {
+) -> Result<(Plan, Option<contract_lower::Sites>), Vec<CompileError>> {
     debug_assert!(refused.data_words.is_empty());
     if let Some((selection, _)) = warned {
         debug_assert_eq!(Some(selection.targets()), manifest.targets.get().copied());
     }
     let manifest_dir = &manifest.dir;
     let views = native::check(
-        &file,
+        file,
         manifest_dir,
         profile,
-        &sources,
+        sources,
         &mut refused.data_words,
     )?;
     let _declared = contract_lower::DeclaredViews::set(
@@ -1006,9 +967,9 @@ fn compile_loaded(
             .collect(),
     );
     let components = sources.frame_components.as_deref();
-    picker::check(&file, Some(manifest_dir))
-        .and(orientationlock::check(&file, Some(manifest_dir)))
-        .and(snapshot::placed::check(&file, manifest_dir, components))
+    picker::check(file, Some(manifest_dir))
+        .and(orientationlock::check(file, Some(manifest_dir)))
+        .and(snapshot::placed::check(file, manifest_dir, components))
         .map_err(|all| {
             all.into_iter()
                 .map(|e| sources.resolve(e))
@@ -1017,7 +978,7 @@ fn compile_loaded(
     // Surface findings join the compile's own refusals; neither hides the other.
     let surface: Vec<CompileError> = match surfaces.then(|| surface::arguments(manifest_dir)) {
         Some(declared) => match declared.map_err(|e| vec![e])? {
-            Some(declared) => contract_analyze::check_surface_arguments(&file, &declared)
+            Some(declared) => contract_analyze::check_surface_arguments(file, &declared)
                 .err()
                 .unwrap_or_default()
                 .into_iter()
@@ -1034,18 +995,18 @@ fn compile_loaded(
     retained::keep_paths(sources.paths());
     let strings = strings::load(manifest_dir, path).map_err(joined)?;
     let mut own = match warned {
-        Some(_) => grants::check(&file, manifest_dir, strings.as_deref()),
+        Some(_) => grants::check(file, manifest_dir, strings.as_deref()),
         None => Vec::new(),
     };
     if warned.is_some() {
-        own.extend(shortcut_warnings(&file, manifest_dir));
+        own.extend(shortcut_warnings(file, manifest_dir));
         let fallbacks = contract_lower::var_tokens::fallback_warning(&sources.var_fallbacks);
         own.extend(fallbacks.map(CompileError::warning));
         let undeclared = contract_lower::var_tokens::undeclared_warning(&sources.var_undeclared);
         own.extend(undeclared.map(CompileError::warning));
     }
     let compiled = compile_file_warned(
-        &file,
+        file,
         contract_lower::Roots {
             assets: Some(app_root),
             assets_real: sources.real_dir.as_deref(),
@@ -1090,9 +1051,9 @@ fn compile_loaded(
         );
     }
     native::implementation_imports(path, manifest_dir, &mut plan)?;
-    reach::from_manifest(path, manifest, profile, &file, &mut plan)?;
+    reach::from_manifest(path, manifest, profile, file, &mut plan)?;
     declaration::origin::check_plan(Some(path), &plan)?;
-    Ok((plan, sites.map(|sites| SourceMap::new(sites, sources))))
+    Ok((plan, sites))
 }
 
 impl From<CompileError> for Vec<CompileError> {
@@ -1131,7 +1092,7 @@ fn compile_file_warned(
     mapped: impl Into<SourceOutput>,
     profile: Profile,
     warned: Option<(&contract_lower::WarningSelection, &mut Vec<CompileError>)>,
-    watch: Option<rerun::WatchOutput>,
+    watch: Option<&mut CompileCapture<'_>>,
 ) -> Result<(Plan, Option<contract_lower::Sites>), Vec<CompileError>> {
     // Each pass runs on what the one before it accepted, and reports all of
     // its own refusals.
@@ -1182,9 +1143,14 @@ fn compile_file_warned(
             fresh
         }
     };
-    if let Some(watch) = watch {
-        let images = contract_lower::image_svg_paths_from_view(&checked.expanded.root.view);
-        let _ = watch.send((file.clone(), images));
+    // Both watchers need every image, including those in branches lowering prunes.
+    let images = || contract_lower::image_svg_paths_from_view(&checked.expanded.root.view);
+    match watch {
+        Some(CompileCapture::Watch(output)) => {
+            let _ = output.send((file.clone(), images()));
+        }
+        Some(CompileCapture::WebJs(slot)) if slot.want_graph => slot.images = Some(images()),
+        _ => {}
     }
     let analysis = contract_analyze::check_all(&checked);
     let mut lower_warnings = Vec::new();

@@ -35,6 +35,7 @@ type ByLocal = HashMap<String, Vec<(Kind, String)>>;
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static IMAGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

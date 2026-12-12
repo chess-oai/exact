@@ -825,3 +825,30 @@ fn a_dropped_use_file_is_no_longer_watched_and_an_icon_svg_saved_during_build_is
     assert!(session.poll::<Saving>().is_none());
     assert_eq!(BAKES.get(), bakes, "dropped input should not rebuild");
 }
+
+#[test]
+fn design_edits_match_fresh_plans_maps_and_refusals() {
+    let dir = TestDir::new("exact-dev-design-reuse");
+    let app = dir.join("app.contract");
+    let design = dir.join("app.forma");
+    fs::write(&app, "component App\n  view\n    column transition=\"opacity dur.fast\"\n      text \"ok\" color=\"ink\"\n").unwrap();
+    let mut session = Session::new(&app, dir.join("app.plan"));
+    // An ordinary edit, then one the loader writes into the view itself,
+    // a broken design and recovery. All edits leave the Contract untouched.
+    for (ink, duration) in [
+        ("#111111", "200ms"),
+        ("#222222", "200ms"),
+        ("#222222", "400ms"),
+        ("#zzzzzz", "400ms"),
+        ("#333333", "400ms"),
+    ] {
+        fs::write(
+            &design,
+            format!("forma t\n\ntheme\n  ink = {ink}\n  dur.fast = {duration}\n"),
+        )
+        .unwrap();
+        let bakes = BAKES.get();
+        builds_as_new(&mut session, &dir);
+        assert_eq!(BAKES.get() > bakes, ink != "#zzzzzz");
+    }
+}

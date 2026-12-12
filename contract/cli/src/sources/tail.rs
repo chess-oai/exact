@@ -275,6 +275,7 @@ pub(crate) fn graph_from_loaded(
     app_root: &Path,
     file: &File,
     sources: &Sources,
+    checked_images: Option<Vec<String>>,
 ) -> SourceGraph {
     let root = path
         .file_name()
@@ -298,7 +299,12 @@ pub(crate) fn graph_from_loaded(
             origin: origin.clone(),
         })
         .collect();
-    let (images, missing_images): (Vec<_>, Vec<_>) = contract_lower::image_svg_paths(file)
+    let (images, missing_images): (Vec<_>, Vec<_>) = checked_images
+        .unwrap_or_else(|| {
+            #[cfg(test)]
+            super::IMAGE_SCANS.with(|count| count.set(count.get() + 1));
+            contract_lower::image_svg_paths(file)
+        })
         .into_iter()
         .map(|p| app_root.join(p))
         .partition(|p| p.is_file());
