@@ -382,10 +382,9 @@ export function recordSourceInputs(stage, field, files, edges, opts = {}) {
       for (const [key, digest] of Object.entries(raw)) declarations.set(pathKey(key, normOpts), digest);
     } catch { /* no staged declarations */ }
   }
-  const paths = files.map(input => {
-    const [rawPath, rawOriginal] = Array.isArray(input) ? input : [input, null];
+  const paths = files.map(rawPath => {
     if (!rawPath) return null;
-    const path = canonicalPath(rawPath, normOpts), original = rawOriginal ? normalizePath(rawOriginal, normOpts) : null;
+    const path = canonicalPath(rawPath, normOpts);
     const keep = (file, from) => {
       if (!from) return null;
       from = normalizePath(from, normOpts);
@@ -398,10 +397,10 @@ export function recordSourceInputs(stage, field, files, edges, opts = {}) {
       return entry.kind === 'file' ? [file, from] : null;
     };
     const rel = relativeWithin(stage, path, normOpts);
-    if (rel === null) return field !== 'modules' ? keep(path, original ?? path) : null;
+    if (rel === null) return field !== 'modules' ? keep(path, path) : null;
     const file = rel.split(pathMod.sep).join('/');
     if (file.startsWith('__exact_') || file === 'app.contract.d.ts') return null;
-    if (file.split('/').includes('node_modules')) return field === 'types' || field === 'resolution' ? keep(file, original ?? packageOrigin(stage, path, normOpts)) : null;
+    if (file.split('/').includes('node_modules')) return field === 'types' || field === 'resolution' ? keep(file, packageOrigin(stage, path, normOpts)) : null;
     if (field === 'modules' && /\.d\.[cm]?ts$/.test(file)) return null;
     let mapped = null;
     for (const [at, from] of roots) {

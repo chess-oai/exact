@@ -646,7 +646,7 @@ export function capturedSources(stage, refusals=null, discovery=false) {
   // Each site that runs code from a string or surviving package DOM/Node global: written beside the stage.
   const warned=new Set();
   let total=0;
-  const resolution=new Map();
+  const resolution=new Set();
   const config=resolve(stage,'__exact_tsconfig.json');
   const aliases={base:stage,paths:existsSync(config) ? JSON.parse(readFileSync(config,'utf8')).compilerOptions.paths : {}};
   // Staged declarations and captured package code sit under a `node_modules` in the stage.
@@ -715,8 +715,7 @@ export function capturedSources(stage, refusals=null, discovery=false) {
       const from=files.get(importer), name=packageName(source), kind=kindOf(options);
       const resolving=async (place)=>{
         const result=await this.resolve(source, place, { ...options, skipSelf: true });
-        const cache=new Map();
-        for (const name of resolutionCandidates(source,place,result?.id,result?.packageJsonPath,aliases)) { const at=canonicalPath(name,{cache}); resolution.set(at,packageOrigin(stage,at,{cache})); }
+        for (const name of resolutionCandidates(source,place,result?.id,result?.packageJsonPath,aliases)) resolution.add(name);
         return result;
       };
       const record=(id)=>edges.set([slash(relative(stage,importer)),source,kind].join('\0'),[slash(relative(stage,importer)),source,kind,id ? slash(relative(stage,id)) : '']);
@@ -1007,8 +1006,7 @@ export async function configure(stage, incremental=false, parse, web=false, buil
       const bundle=await build({...bundleOptions,cwd:stage,input:resolve(stage,discoveryEntry),tsconfig:path,logLevel:'silent',plugins:[capturedSources(stage,null,true)]});
       try {
         await bundle.generate({format:'esm'});
-        const cache=new Map();
-        recordSourceInputs(stage,'resolution',[...await bundle.watchFiles,...configs].map(file=>[file,packageOrigin(stage,file,{cache})]),undefined,{cache});
+        recordSourceInputs(stage,'resolution',[...await bundle.watchFiles,...configs]);
       } finally { await bundle.close(); }
     } catch { /* The normal bundle and checker report resolution and syntax errors. */ }
     const inputs=JSON.parse(readFileSync(resolve(stage,'__exact_inputs.json'),'utf8'));
@@ -1464,8 +1462,8 @@ export async function check(stage, tsc, libraries) {
           if (overlaps.length) return fail(new Error(overlaps.join('\n')));
         }
         const cache=new Map();
-        recordSourceInputs(stage,'types',files.map(file=>[file,packageOrigin(stage,file,{cache})]),undefined,{cache});
-        recordSourceInputs(stage,'resolution',resolution.map(file=>[file,packageOrigin(stage,file,{cache})]),undefined,{cache});
+        recordSourceInputs(stage,'types',files,undefined,{cache});
+        recordSourceInputs(stage,'resolution',resolution,undefined,{cache});
       }
       catch (error) { return fail(error); }
       done();

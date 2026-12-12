@@ -625,7 +625,7 @@ test('discovery and freshness use the bake across mounted imports and checker-on
 }, 30000);
 
 test('checker paths track the sources of a published web build', async () => {
-  const { checkerOutput, packageOrigin, recordSourceInputs } = await import('../src/__exact_env.mjs');
+  const { checkerOutput, recordSourceInputs } = await import('../src/__exact_env.mjs');
   const { shown, webChanges, webInputDigests } = await import('../../../scripts/agent-launch.mjs');
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-checker-paths-'));
   const app = { dir, manifest: {} };
@@ -636,15 +636,16 @@ test('checker paths track the sources of a published web build', async () => {
     mkdirSync(stage, { recursive: true });
     writeFileSync(resolve(dir, 'app.ts'), 'export const value = 1;\n');
     writeFileSync(resolve(stage, '__exact_paths.json'), JSON.stringify({ app: dir }));
+    writeFileSync(resolve(stage, '__exact_declarations.json'), JSON.stringify({ packages: [['node_modules/pkg', resolve(dir, 'installed')]] }));
     const loaded = ['__exact_entry.ts', '__exact_env.d.ts', 'app.contract.d.ts', 'app.ts'];
     for (const file of loaded) writeFileSync(resolve(stage, file), file === 'app.ts' ? readFileSync(resolve(dir, file)) : '');
     const { files, resolution } = checkerOutput([
       ...loaded.map(file => checkerPath(resolve(stage, file))),
-      `File '${checkerPath(resolve(stage, 'app.contract.ts'))}' does not exist.`,
+      ...['app.contract.ts', 'node_modules/pkg/index.ts'].map(file => `File '${checkerPath(resolve(stage, file))}' does not exist.`),
     ].join('\r\n'));
     recordSourceInputs(stage, 'modules', [resolve(stage, 'app.ts')]);
-    recordSourceInputs(stage, 'types', files.map(path => [path, packageOrigin(stage, path)]));
-    recordSourceInputs(stage, 'resolution', resolution.map(path => [path, packageOrigin(stage, path)]));
+    recordSourceInputs(stage, 'types', files);
+    recordSourceInputs(stage, 'resolution', resolution);
     const sourceInputs = JSON.parse(readFileSync(resolve(stage, '__exact_inputs.json'), 'utf8'));
     writeFileSync(resolve(pending, '.exact-build.json'), JSON.stringify({
       target: 'js', inputs: webInputDigests(app, true, [], sourceInputs), inputRoots: [], sourceInputs,
@@ -652,6 +653,7 @@ test('checker paths track the sources of a published web build', async () => {
     renameSync(pending, dist);
     expect(webChanges(dist, app).all).toEqual([]);
     expect(sourceInputs.reads).toContainEqual({ kind: 'absent', path: resolve(dir, 'app.contract.ts') });
+    expect(sourceInputs.reads).toContainEqual({ kind: 'absent', path: resolve(dir, 'installed/index.ts') });
     const old = new Date('2020-01-01');
     for (const file of ['app.contract.ts', 'app.ts']) {
       writeFileSync(resolve(dir, file), 'export const value = 2;\n');
