@@ -498,6 +498,14 @@ public final class Agent {
             session.canvases.settle(now: session.now())
             emit(tagged(r))
         case "type":
+            var req = req
+            if let chord = req["key"] as? String, chord.contains("Mod") {
+                guard let resolved = KeyCodes.driverChord(chord) else {
+                    emit(tagged(["error": "key: invalid Mod chord \(chord)", "malformed": true]))
+                    return
+                }
+                req["key"] = resolved
+            }
             let r = completingInput(releaseCanvasKey(req) ?? type(req))
             session.canvases.settle(now: session.now())
             emit(tagged(r))

@@ -3,7 +3,7 @@
 // one of these browsers is selected.
 import { checkModeInPage, checkWebInputs, finishWebPrefer } from './agent-prefer.mjs';
 import { isNavigationContextError, missingAdapterError, pageStateLine, storedScript, substitutesScript, unbootedPage } from './agent-web.mjs';
-import { MalformedOperation, keyArguments } from './agent-keys.mjs';
+import { MalformedOperation, browserChord, keyArguments } from './agent-keys.mjs';
 import { createServer } from 'node:http';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -548,6 +548,7 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
       async reveal(id) { const r = await ask({ op: 'reveal', id }); if (r.scrolled) await frame(); return r; },
       prefer(media, pageFacts, fold = {}, mode = {}, tag = null) { return preferPlaywright({ name, emulated, page, frame, ask, media, pageFacts, mode, tag }); },
       async input(id, kind, opts) {
+        if (kind === 'key') opts = { ...opts, key: await browserChord(opts.key, evaluate) };
         if (kind === 'history') { const reply = await ask({ op: 'tap', id, history: opts.history }); if (reply.error) throw new Error(reply.error); await frame(); return reply; }
         // @ref LLP 1098 D10 — the handler the browser would call, through the media glue's `act`, as the
         // Chrome carrier delivers it: no box is needed (an `audio` without controls has none).

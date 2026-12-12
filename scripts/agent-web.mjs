@@ -43,7 +43,7 @@ import { fileDrag, driverFiles, pageContact } from './agent-drag.mjs';
 import { faultOperationError } from '../host/web/agent-parameters.js';
 import {
   MalformedOperation,
-  cdpKey,
+  browserChord, cdpKey,
   browserKey,
   withHeldModifiers,
   deliverClipboard,
@@ -923,7 +923,10 @@ export async function attachWebTarget({
         return heldForClick(call, kind, opts, () => this.deliverInput(id, kind, opts));
       },
       async deliverInput(id, kind, opts) {
-        if (kind === 'key') cdpKey(opts.key); // Refuse before focus or browser input.
+        if (kind === 'key') {
+          opts = { ...opts, key: await browserChord(opts.key, evaluate) };
+          cdpKey(opts.key); // Refuse before focus or browser input.
+        }
         // @ref LLP 1038 D11 — history.go delivers popstate in the page.
         if (kind === 'history') {
           const reply = await ask({ op: 'tap', id, history: opts.history });

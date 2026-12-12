@@ -155,6 +155,16 @@ final class SurfaceControlIOSTests: XCTestCase {
         withExtendedLifetime(window) {}
     }
 
+    func testDriverModUsesCommandOnApple() throws {
+        let chord = try XCTUnwrap(KeyCodes.driverChord("Shift+Mod+K"))
+        XCTAssertEqual(KeyCodes.split(chord).key, "K")
+        XCTAssertEqual(KeyCodes.modifierPresses(chord).map(\.key), ["Shift", "Meta"])
+        XCTAssertEqual(KeyCodes.driverChord("Mod++"), "Meta++")
+        for invalid in ["Mod", "Mod+", "Mod+Mod+K", "Control+Mod+K", "Mod+Meta+K"] {
+            XCTAssertNil(KeyCodes.driverChord(invalid))
+        }
+    }
+
     /// b6 review B6: a chord the iOS agent types at a world's canvas is split
     /// before the keyboard's route; nothing taking it, the world hears its key.
     func testAgentChordAtACanvasReachesTheWorldByItsKey() {

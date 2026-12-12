@@ -1,6 +1,7 @@
 // The driver's keys and typed input: a chord as CDP's key event, the browser's and the
 // native carriers' key paths, a held key, a held device request's target, and the CLI's
 // `type` and `tap` forms. Split from agent.mjs, which re-exports each.
+import { shortcutKeyboard } from '../host/web/navigation/environment.js';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { dragArguments, dragWords } from './agent-drag.mjs';
@@ -151,11 +152,32 @@ export function cdpKey(chord) {
   return { code, key, vk, modifiers, text, location };
 }
 
+// The driver also accepts physical names (KeyK) outside aria-keyshortcuts'
+// vocabulary. Resolve only the portable modifier, preserving key spelling and order.
+function driverChord(chord, primary) {
+  const parts = chord.split('+'), index = parts.indexOf('Mod');
+  if (index < 0) return chord;
+  if (index === parts.length - 1 || index !== parts.lastIndexOf('Mod') ||
+      parts.includes('Meta') || parts.includes('Control') || (chord.endsWith('+') && !chord.endsWith('++'))) {
+    throw new MalformedOperation(`key: invalid Mod chord ${chord}`);
+  }
+  parts[index] = primary;
+  return parts.join('+');
+}
+
+/** Resolve against the browser under test, which may run on a different OS (#4075). */
+export async function browserChord(chord, evaluate) {
+  if (typeof chord !== 'string' || !chord.split('+').includes('Mod')) return chord;
+  const platform = await evaluate('navigator.userAgentData?.platform || navigator.platform');
+  return driverChord(chord, shortcutKeyboard({ platform }) === 1 ? 'Meta' : 'Control');
+}
+
 /** Validate before resolving a target, using the selected carrier's key vocabulary. */
 export async function validateKey(key, { host, browser }) {
-  const chord = String(key);
   // A native host parses the name itself and labels an unknown one in its reply; its vocabulary is its own.
   if (host !== 'web') return;
+  // The two concrete modifiers accept the same keys. Only delivery needs the page.
+  const chord = driverChord(String(key), 'Control');
   if (!browser || browser === 'chrome') cdpKey(chord);
   else {
     const { chordKeys } = await import('./agent-playwright.mjs');

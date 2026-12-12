@@ -3,11 +3,29 @@
 import { test, expect } from 'bun:test';
 import { resolve } from 'node:path';
 import { chordKeys } from './agent-playwright.mjs';
-import { KEY_REPEAT, validateKey, typeFor, cdpKey, withHeldModifiers, browserKey, nativeKey, typeArguments, typeCommand, tapWords, tapArguments, swipeDrag, pointerGap, intoArguments, MalformedOperation, clockSlices, padOp, postCommand, postInto, resizeArguments, mouseContact } from './agent-keys.mjs';
+import { KEY_REPEAT, browserChord, validateKey, typeFor, cdpKey, withHeldModifiers, browserKey, nativeKey, typeArguments, typeCommand, tapWords, tapArguments, swipeDrag, pointerGap, intoArguments, MalformedOperation, clockSlices, padOp, postCommand, postInto, resizeArguments, mouseContact } from './agent-keys.mjs';
 import { open } from './agent.mjs';
 import { helpText } from './help.mjs';
 import { launchFacts } from './agent-launch.mjs';
 import { dragInWords } from './agent-drag.mjs';
+
+test('Mod follows the driven page on both browser carriers and preserves modifier order', async () => {
+  for (const [platform, primary] of [['MacIntel', 'Meta'], ['iPad', 'Meta'], ['Win32', 'Control'], ['Linux', 'Control']]) {
+    const evaluate = async () => platform;
+    const chord = await browserChord('Shift+Mod+K', evaluate);
+    expect(cdpKey(chord)).toEqual(cdpKey(`Shift+${primary}+K`));
+    expect(chordKeys(chord)).toEqual(chordKeys(`Shift+${primary}+K`));
+    expect(await browserChord('Mod++', evaluate)).toBe(`${primary}++`);
+    expect(await browserChord('Mod+KeyK', evaluate)).toBe(`${primary}+KeyK`);
+  }
+  expect(await browserChord('Meta+k', () => { throw Error('unexpected page lookup'); })).toBe('Meta+k');
+  for (const browser of ['chrome', 'webkit']) {
+    await validateKey('Mod+K', { host: 'web', browser });
+    for (const key of ['Mod', 'Mod+', 'Mod+Mod+K', 'Control+Mod+K', 'Mod+Meta+K']) {
+      await expect(validateKey(key, { host: 'web', browser })).rejects.toThrow(MalformedOperation);
+    }
+  }
+});
 
 test('hover accepts a point (`at`) on both plain hover and hover wheel, and refuses modifiers on plain hover', () => {
   expect(tapWords(['chart', 'hover'])).toEqual(['chart', { hover: true }]);

@@ -4428,7 +4428,10 @@ action compose(k: string, e: KeyboardEvent)
 `textarea value=draft input=write key=compose`. A shortcut reads the modifier
 the platform's users press: `(e.metaKey or e.ctrlKey) and k == "s"` saves on a
 Mac and elsewhere. The driver presses chords in Playwright's spelling (`type
-"composer" key "Shift+Enter"`, `key "Meta+s"`).
+"composer" key "Shift+Enter"`, `key "Meta+s"`). Use `key "Mod+K"` to press
+the same shortcut as `aria-keyshortcuts="Mod+K"` on the host under test.
+`Mod` means Command on Apple platforms and Control elsewhere. It can
+combine with Shift or Alt. Use it once, without an explicit Meta or Control.
 
 Hints while ⌘ is held, and a held ⌘W that closes one panel, not one per
 repeat, by the physical key whatever the layout types. Held modifiers are

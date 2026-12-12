@@ -6,6 +6,17 @@ import Carbon.HIToolbox
 #endif
 
 package enum KeyCodes {
+    /// Resolve the driver's portable modifier before either key edge is routed (#4075).
+    static func driverChord(_ chord: String) -> String? {
+        var parts = chord.components(separatedBy: "+")
+        guard let index = parts.firstIndex(of: "Mod") else { return chord }
+        guard index < parts.count - 1, parts.lastIndex(of: "Mod") == index,
+              !parts.contains("Control"), !parts.contains("Meta"),
+              !chord.hasSuffix("+") || chord.hasSuffix("++") else { return nil }
+        parts[index] = "Meta"
+        return parts.joined(separator: "+")
+    }
+
     #if os(macOS)
     package static let mac: [Int: String] = [
         kVK_ANSI_A: "KeyA", kVK_ANSI_B: "KeyB", kVK_ANSI_C: "KeyC", kVK_ANSI_D: "KeyD",
