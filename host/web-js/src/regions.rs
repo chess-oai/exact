@@ -64,20 +64,16 @@ impl Em<'_> {
     }
 
     fn unsettled(&mut self, owner: Option<u32>, scope: &mut Scope) -> Result<String, String> {
-        let rows: Vec<_> = self
-            .plan
-            .derives
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.unsettled && row.owner.map(|a| a.0) == owner)
-            .collect();
+        let Some(rows) = self.answers.owned.get(&owner).map(|r| &r.derives) else {
+            return Ok(String::new());
+        };
         if rows.is_empty() {
             return Ok(String::new());
         }
         if owner.is_some() {
             let arm_depth = self.mount_templates.scope_depth + 1;
             let names = std::rc::Rc::make_mut(&mut scope.local_derives);
-            for (ordinal, &(i, _)) in rows.iter().enumerate() {
+            for (ordinal, &i) in rows.iter().enumerate() {
                 if scope.capture {
                     names.insert(i, (format!("_{ordinal}"), arm_depth));
                 } else {
@@ -111,7 +107,8 @@ impl Em<'_> {
         let mut entries = Vec::with_capacity(rows.len());
         let mut read_parts = Vec::new();
         let mut memo_parts = Vec::new();
-        for (i, row) in rows {
+        for &i in rows {
+            let row = &self.plan.derives[i];
             let (name, ref_name) = match scope.local_derives.get(&i) {
                 Some((suffix, depth)) if *depth > 0 => (
                     code::binder_decl(*depth, "d_L", suffix),
@@ -337,32 +334,17 @@ impl Em<'_> {
             .capture
             .then(|| code::binder_decl(arm_depth, "$a", ""));
         let name = local_name.as_deref().unwrap_or(name);
-        // A child's resources this arm's instances own (LLP 1035.005.004 D1).
-        let requests: Vec<usize> = (plan.resources.iter().enumerate())
-            .filter(|(_, r)| r.owner.is_some_and(|a| a.0 == arm))
-            .map(|(i, _)| i)
-            .collect();
-        // And its mutations (D6).
-        let sends: Vec<usize> = (plan.mutations.iter().enumerate())
-            .filter(|(_, m)| m.owner.is_some_and(|a| a.0 == arm))
-            .map(|(i, _)| i)
-            .collect();
-        let tasks: Vec<usize> = plan
-            .timers
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.owner.is_some_and(|a| a.0 == arm))
-            .map(|(i, _)| i)
-            .collect();
-        let has_action_derives = self
-            .action_owned_derives
-            .iter()
-            .any(|&i| plan.derives[i].owner.is_some_and(|a| a.0 == arm));
-        if self.answers.slots(arm).is_empty()
-            && requests.is_empty()
-            && sends.is_empty()
-            && tasks.is_empty()
-            && !has_action_derives
+        let Some(owned) = self.answers.owned.get(&Some(arm)) else {
+            return Ok(String::new());
+        };
+        if owned.slots.is_empty()
+            && owned.requests.is_empty()
+            && owned.sends.is_empty()
+            && owned.tasks.is_empty()
+            && !owned
+                .derives
+                .iter()
+                .any(|i| self.action_owned_derives.contains(i))
         {
             return self.unsettled(Some(arm), scope);
         }
@@ -376,12 +358,10 @@ impl Em<'_> {
             name.to_string()
         });
         scope.owned_arms.insert(arm);
-        scope
-            .row_slots
-            .extend(self.answers.slots(arm).iter().copied());
+        scope.row_slots.extend(&owned.slots);
         decl.push_str(&self.unsettled(Some(arm), scope)?);
-        for &k in self.answers.slots(arm) {
-            scope.row_slots.insert(k);
+        let owned = &self.answers.owned[&Some(arm)];
+        for &k in &owned.slots {
             let slot = &plan.slots[k];
             let init = code::expression(
                 plan,
@@ -415,7 +395,7 @@ impl Em<'_> {
         }
         // Asked after the instance's state is initialized (D2).
         let path = scope.path.clone().unwrap_or_else(|| "\"\"".into());
-        for i in requests {
+        for &i in &owned.requests {
             decl.push_str(&super::resources::owned(
                 plan,
                 i,
@@ -427,7 +407,7 @@ impl Em<'_> {
             )?);
         }
         // Made after its requests, which its sends refresh.
-        for i in sends {
+        for &i in &owned.sends {
             decl.push_str(&super::mutations::owned(
                 plan,
                 i,
@@ -436,7 +416,7 @@ impl Em<'_> {
                 &mut self.uses,
             )?);
         }
-        for i in tasks {
+        for &i in &owned.tasks {
             decl.push_str(&super::timers::task(plan, i, scope, &mut self.uses)?);
         }
         Ok(decl)

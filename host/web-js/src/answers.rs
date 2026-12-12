@@ -30,6 +30,16 @@ pub(super) struct SizeStyles {
     pub by_row: [Vec<(String, String)>; 2],
 }
 
+/// Arm-owned declarations in plan order. The root only looks up unsettled derives.
+#[derive(Default)]
+pub(super) struct Owned {
+    pub slots: Vec<usize>,
+    pub requests: Vec<usize>,
+    pub sends: Vec<usize>,
+    pub tasks: Vec<usize>,
+    pub derives: Vec<usize>,
+}
+
 pub(super) struct Answers<'a> {
     plan: &'a Plan,
     dependencies: Option<SiteIndex>,
@@ -39,8 +49,7 @@ pub(super) struct Answers<'a> {
     pub varying: bool,
     /// Whether the plan has modes on the web ([`crate::modes::active`]).
     pub modes: bool,
-    /// Each arm's own slots, in plan order (`regions.rs`).
-    slots: Vec<Vec<usize>>,
+    pub owned: HashMap<Option<u32>, Owned>,
     /// Navigation bindings and regions that can change the page's status.
     status: StatusSites,
     status_owners: HashSet<u32>,
@@ -59,10 +68,34 @@ pub(super) struct Answers<'a> {
 
 impl<'a> Answers<'a> {
     pub fn new(plan: &'a Plan, sites: &super::Sites) -> Answers<'a> {
-        let mut slots = vec![Vec::new(); plan.arms.len()];
-        for (k, slot) in plan.slots.iter().enumerate() {
-            if let Some(own) = slot.owner.and_then(|a| slots.get_mut(a.0 as usize)) {
-                own.push(k);
+        let mut owned = HashMap::<_, Owned>::new();
+        for (i, row) in plan.slots.iter().enumerate() {
+            if let Some(arm) = row.owner {
+                owned.entry(Some(arm.0)).or_default().slots.push(i);
+            }
+        }
+        for (i, row) in plan.resources.iter().enumerate() {
+            if let Some(arm) = row.owner {
+                owned.entry(Some(arm.0)).or_default().requests.push(i);
+            }
+        }
+        for (i, row) in plan.mutations.iter().enumerate() {
+            if let Some(arm) = row.owner {
+                owned.entry(Some(arm.0)).or_default().sends.push(i);
+            }
+        }
+        for (i, row) in plan.timers.iter().enumerate() {
+            if let Some(arm) = row.owner {
+                owned.entry(Some(arm.0)).or_default().tasks.push(i);
+            }
+        }
+        for (i, row) in plan.derives.iter().enumerate() {
+            if row.unsettled {
+                owned
+                    .entry(row.owner.map(|a| a.0))
+                    .or_default()
+                    .derives
+                    .push(i);
             }
         }
         let status = status_sites(plan, sites);
@@ -76,7 +109,7 @@ impl<'a> Answers<'a> {
                     && matches!(crate::measures::kind(r), Some(Kind::Type | Kind::Family))
             }),
             modes: crate::modes::runtime(plan),
-            slots,
+            owned,
             status,
             status_owners,
             styles: None,
@@ -84,11 +117,6 @@ impl<'a> Answers<'a> {
             tokens: None,
             maps: HashMap::new(),
         }
-    }
-
-    /// Arm `arm`'s own slots.
-    pub fn slots(&self, arm: u32) -> &[usize] {
-        self.slots.get(arm as usize).map_or(&[], Vec::as_slice)
     }
 
     /// A list row's parent inputs, from the native engine's dependency table.

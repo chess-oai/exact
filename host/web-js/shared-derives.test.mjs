@@ -1097,3 +1097,39 @@ component Trapper
     expect(logs.filter(line => line.includes('refused'))).toEqual([]);
   });
 }, 60000);
+
+test('sibling arms bind action reads to their own derived values after a remount', async () => {
+  const arms = Array.from({ length: 16 }, (_, i) => `      if show
+        Counter(n=base + ${i})`).join('\n');
+  await pageFor(`component App
+  state show = true
+  state base = 1
+  action toggle
+    show = !show
+  view
+    column
+      button "Toggle" press=toggle testId="toggle"
+${arms}
+
+component Counter
+  props
+    n: number
+  state count = 1
+  derive total = n + count
+  derive next = total + 1
+  action step
+    count = next
+  view
+    button press=step testId=n.toString()
+      text total.toString()
+`, async page => {
+    const first = page.getByTestId('1'), last = page.getByTestId('16');
+    await last.click();
+    expect(await last.textContent()).toBe('34');
+    expect(await first.textContent()).toBe('2');
+    await page.getByTestId('toggle').click();
+    await last.waitFor({ state: 'detached' });
+    await page.getByTestId('toggle').click();
+    expect(await last.textContent()).toBe('17');
+  });
+}, 60000);
