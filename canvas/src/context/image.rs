@@ -11,6 +11,7 @@
 use super::{lock, throw, Context2d, DomException, Inner, Paint};
 use crate::geom::Matrix;
 use crate::list::{text_operands, Op};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// The decoded image handles a context can draw. [`ImageTable`] is the one
@@ -84,27 +85,26 @@ pub struct ImageTable {
 
 #[derive(Default)]
 struct ImageState {
-    ready: Vec<(String, (u32, u32))>,
+    ready: HashMap<String, (u32, u32)>,
     broken: Vec<(String, String)>,
-    pending: Vec<String>,
+    pending: HashSet<String>,
     requests: Vec<String>,
-    /// Each handle's canvases: those whose latest draw, or the one under
-    /// way, asked for it.
-    subscribers: Vec<(String, Vec<u64>)>,
-    /// What each canvas's draw under way has asked for.
-    drawing: Vec<(u64, Vec<String>)>,
+    /// Subscribers in request order. The flag records use in the draw under way.
+    subscribers: HashMap<String, Vec<(u64, bool)>>,
 }
 
 impl ImageState {
-    fn subscribers(&mut self, src: &str) -> &mut Vec<u64> {
-        let i = match self.subscribers.iter().position(|(s, _)| s == src) {
-            Some(i) => i,
-            None => {
-                self.subscribers.push((src.to_string(), Vec::new()));
-                self.subscribers.len() - 1
-            }
-        };
-        &mut self.subscribers[i].1
+    fn finish(&mut self, canvas: u64, forget: bool) {
+        self.subscribers.retain(|_, subs| {
+            subs.retain_mut(|(id, used)| *id != canvas || (!forget && std::mem::take(used)));
+            !subs.is_empty()
+        });
+    }
+
+    fn release(&mut self, src: &str) {
+        self.ready.remove(src);
+        self.broken.retain(|(b, _)| b != src);
+        self.pending.remove(src);
     }
 }
 
@@ -119,25 +119,20 @@ impl Images for ImageTable {
         let mut s = self.state();
         // A canvas that drew it is drawn again when it is answered again: the
         // host decodes a released handle a draw in flight still used.
-        let subs = s.subscribers(src);
-        if !subs.contains(&canvas) {
-            subs.push(canvas);
-        }
-        let drawing = match s.drawing.iter().position(|(c, _)| *c == canvas) {
-            Some(i) => &mut s.drawing[i].1,
+        match s.subscribers.get_mut(src) {
+            Some(subs) => match subs.iter_mut().find(|(id, _)| *id == canvas) {
+                Some((_, used)) => *used = true,
+                None => subs.push((canvas, true)),
+            },
             None => {
-                s.drawing.push((canvas, Vec::new()));
-                &mut s.drawing.last_mut().expect("pushed").1
+                s.subscribers.insert(src.to_owned(), vec![(canvas, true)]);
             }
-        };
-        if !drawing.iter().any(|d| d == src) {
-            drawing.push(src.to_string());
         }
-        if let Some((_, size)) = s.ready.iter().find(|(r, _)| r == src) {
+        if let Some(size) = s.ready.get(src) {
             return Some(*size);
         }
-        if !s.broken.iter().any(|(b, _)| b == src) && !s.pending.iter().any(|p| p == src) {
-            s.pending.push(src.to_string());
+        if !s.pending.contains(src) && !s.broken.iter().any(|(b, _)| b == src) {
+            s.pending.insert(src.to_owned());
             s.requests.push(src.to_string());
         }
         None
@@ -153,23 +148,23 @@ impl Images for ImageTable {
 
     fn answer(&self, src: &str, result: Result<(u32, u32), String>, also: &[u64]) -> Vec<u64> {
         let mut s = self.state();
-        s.pending.retain(|p| p != src);
-        s.ready.retain(|(r, _)| r != src);
-        s.broken.retain(|(b, _)| b != src);
+        s.release(src);
         match result {
-            Ok(size) if size.0 > 0 && size.1 > 0 => s.ready.push((src.to_string(), size)),
+            Ok(size) if size.0 > 0 && size.1 > 0 => {
+                s.ready.insert(src.to_owned(), size);
+            }
             Ok(_) => s
                 .broken
                 .push((src.to_string(), "the image is zero-sized".into())),
             Err(why) => s.broken.push((src.to_string(), why)),
         }
-        let subs = s.subscribers(src);
-        for l in also {
-            if !subs.contains(l) {
-                subs.push(*l);
+        let subs = s.subscribers.entry(src.to_owned()).or_default();
+        for &id in also {
+            if !subs.iter().any(|(c, _)| *c == id) {
+                subs.push((id, false));
             }
         }
-        subs.clone()
+        subs.iter().map(|(id, _)| *id).collect()
     }
 
     fn broken(&self, canvas: u64) -> Vec<String> {
@@ -178,45 +173,30 @@ impl Images for ImageTable {
             .iter()
             .filter(|(src, _)| {
                 s.subscribers
-                    .iter()
-                    .any(|(x, l)| x == src && l.contains(&canvas))
+                    .get(src)
+                    .is_some_and(|subs| subs.iter().any(|(id, _)| *id == canvas))
             })
             .map(|(src, why)| format!("{src}: {why}"))
             .collect()
     }
 
     fn release(&self, src: &str) {
-        let mut s = self.state();
-        s.ready.retain(|(r, _)| r != src);
-        s.broken.retain(|(b, _)| b != src);
-        s.pending.retain(|p| p != src);
+        self.state().release(src);
     }
 
     fn drew(&self, canvas: u64) {
-        let mut s = self.state();
-        let asked = match s.drawing.iter().position(|(c, _)| *c == canvas) {
-            Some(i) => s.drawing.swap_remove(i).1,
-            None => Vec::new(),
-        };
-        for (src, subs) in &mut s.subscribers {
-            if !asked.contains(src) {
-                subs.retain(|c| *c != canvas);
-            }
-        }
-        s.subscribers.retain(|(_, subs)| !subs.is_empty());
+        self.state().finish(canvas, false);
     }
 
     fn forget(&self, canvas: u64) {
-        let mut s = self.state();
-        s.drawing.retain(|(c, _)| *c != canvas);
-        for (_, subs) in &mut s.subscribers {
-            subs.retain(|c| *c != canvas);
-        }
-        s.subscribers.retain(|(_, subs)| !subs.is_empty());
+        self.state().finish(canvas, true);
     }
 
     fn named(&self, src: &str) -> bool {
-        (self.state().subscribers.iter()).any(|(s, subs)| s == src && !subs.is_empty())
+        self.state()
+            .subscribers
+            .get(src)
+            .is_some_and(|subs| !subs.is_empty())
     }
 }
 
@@ -339,6 +319,24 @@ mod size_tests {
     use super::*;
 
     #[test]
+    fn redraw_retires_only_the_missing_subscriptions() {
+        let t = ImageTable::default();
+        for canvas in [3, 1, 3] {
+            t.size(canvas, "a");
+            t.size(canvas, "b");
+        }
+        assert_eq!(t.take_requests(), ["a", "b"]);
+        t.drew(3);
+        t.size(3, "b");
+        t.drew(3);
+        assert_eq!(t.answer("a", Ok((1, 2)), &[]), [1]);
+        assert_eq!(t.answer("b", Ok((3, 4)), &[1]), [3, 1]);
+        t.forget(1);
+        assert!(!t.named("a"));
+        assert!(t.named("b"));
+    }
+
+    #[test]
     fn oversized_dimensions_return_an_exception() {
         assert_eq!(
             ImageData::new_with_sw(0, 1).unwrap_err().name,
@@ -435,14 +433,14 @@ impl Inner {
 
     /// The handle's id in this generation, recording it on first use.
     fn image_id(&mut self, src: &str) -> u32 {
-        if let Some((_, id)) = self.image_ids.iter().find(|(s, _)| s == src) {
+        if let Some(id) = self.image_ids.get(src) {
             return *id;
         }
         let id = self.next_object();
         let mut ops = vec![id as f64];
         text_operands(src, &mut ops);
         self.op(Op::Image, &ops);
-        self.image_ids.push((src.to_string(), id));
+        self.image_ids.insert(src.to_owned(), id);
         id
     }
 
