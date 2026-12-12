@@ -364,23 +364,19 @@ export function createFileStore(appId, timers = ownTimers) {
     const copied = owned ? structuredClone(data, { transfer: [data] }) : bytes(data);
     const base = await run(true, (records, changes) => {
       directory(records, parentOf(path));
-      const previous = records.get(path);
-      if (previous) file(records, path);
-      let contents = copied, type, blob;
-      if (append && previous?.pool) return previous;
-      if (append && previous) {
-        if (previous.contents instanceof Blob) {
-          contents = new Blob([previous.contents, copied], { type: previous.contents.type });
-        } else {
-          const joined = new Uint8Array(previous.contents.byteLength + copied.byteLength);
-          joined.set(new Uint8Array(previous.contents));
-          joined.set(new Uint8Array(copied), previous.contents.byteLength);
-          contents = joined.buffer;
-          type = previous.type;
-          blob = previous.blob;
-        }
+      const previous = records.has(path) && file(records, path);
+      const prior = append && previous;
+      if (prior?.pool) return prior;
+      let contents = copied;
+      if (prior?.contents instanceof Blob) {
+        contents = new Blob([prior.contents, copied], { type: prior.contents.type });
+      } else if (prior) {
+        const joined = new Uint8Array(prior.contents.byteLength + copied.byteLength);
+        joined.set(new Uint8Array(prior.contents));
+        joined.set(new Uint8Array(copied), prior.contents.byteLength);
+        contents = joined.buffer;
       }
-      changes.put(fileRec(path, contents, type, blob));
+      changes.put(fileRec(path, contents, prior?.type, prior?.blob));
       if (!previous) changes.touch(parentOf(path));
     }, [path, parentOf(path)], undefined, undefined, database, database ? [] : [path]);
     if (base) {
@@ -407,8 +403,7 @@ export function createFileStore(appId, timers = ownTimers) {
         if (refused) { refusedByCaller = true; throw refused; }
         for (const { path, contents, type, blob } of items) {
           directory(records, parentOf(path));
-          const previous = records.get(path);
-          if (previous) file(records, path);
+          const previous = records.has(path) && file(records, path);
           changes.put(fileRec(path, contents, type, blob));
           if (!previous) changes.touch(parentOf(path));
         }
@@ -530,6 +525,7 @@ export function createFileStore(appId, timers = ownTimers) {
     putBlobs,
     writeFile(path, data) { return write(path, data, false); },
     atomicWriteFile(path, data) { return write(path, data, false); },
+    writeSnapshot(path, data, append) { return write(path, data, append, true); },
     // Trusted host only: takes an ArrayBuffer and detaches it from its caller.
     atomicWriteOwnedFile(path, data, database = false) { return write(path, data, false, true, database); },
     appendFile(path, data) { return write(path, data, true); },
@@ -687,8 +683,9 @@ export function createFileSystem(appId, grants, timers = ownTimers) {
     fs[method] = async (path, data) => {
       path = authorize(grants, 'fs.write', path);
       // Preserve call-time bytes even when lock acquisition crosses a task.
-      if (['writeFile', 'atomicWriteFile', 'appendFile'].includes(method)) data = bytes(data);
-      return mutate([path], () => store[method](path, data));
+      if (method === 'mkdir' || method === 'rm') return mutate([path], () => store[method](path));
+      const copied = bytes(data);
+      return mutate([path], () => store.writeSnapshot(path, copied, method === 'appendFile'));
     };
   }
   for (const method of ['rename', 'copyFile']) {
