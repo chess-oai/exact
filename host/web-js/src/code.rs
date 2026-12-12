@@ -1413,6 +1413,13 @@ impl<'a> Translator<'a> {
         self.flush();
         let r = reg(self.stack.len());
         self.max_depth = self.max_depth.max(self.stack.len() + 1);
+        // On a shared budget, budget.js's `$L` runs the loop below: one call in place of 330 bytes a loop.
+        if self.shared {
+            let l = self.uses.budget("$L");
+            self.out
+                .push_str(&format!("{r}={l}($budget,{list},{f},{pc},{});", map as u8));
+            return r;
+        }
         let t = self.uses.budget("$T");
         let (p, q, eb, u) = (
             self.uses.budget("$p"),
@@ -1426,8 +1433,7 @@ impl<'a> Translator<'a> {
         let add = format!(
             "if(typeof $v===\"string\"){{$c++;$b+=$e?{u}($v):3*$v.length}}else if(typeof $v===\"object\"&&$v!==null){{$c+={p}($v,$e);$b+={eb}}}else $c++;if($c>16777216||$b>67108864&&($e||($e=1,$b={q}($o,{kept}))>67108864)){t}(\"ValueTooLarge\",{pc})"
         );
-        let steps = if self.shared { "$budget.s" } else { "$s" };
-        let step = format!("if(++{steps}>65536){t}(\"IterationLimit\",{pc});");
+        let step = format!("if(++$s>65536){t}(\"IterationLimit\",{pc});");
         let each = if map {
             format!("const $v=$f($a[$k],$k);$o[$k]=$v;{add}")
         } else {

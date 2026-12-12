@@ -307,14 +307,15 @@ fn at_read_rows_share_the_readers_list_and_call_budgets() {
     }
     let js = crate::emit::emit(&plan, false, false).unwrap().js;
     assert!(js.contains("const d_0=$atRead("), "{js}");
-    assert_eq!(js.matches("++$budget.s>65536").count(), 1, "{js}");
+    assert!(js.contains("$L($budget,"), "{js}");
+    assert!(!js.contains("++$budget.s>65536"), "{js}");
     assert!(js.contains("d_0(undefined,"), "{js}");
     assert!(!js.contains("const d_0=memo"), "{js}");
 }
 
-#[test]
-fn emitted_row_graphs_stop_at_the_shared_work_and_depth_limits() {
-    let temp = std::env::temp_dir().join(format!("exact-row-bounds-{}", std::process::id()));
+/// A directory holding budget.js, rt-link.js and an rt.js stand-in whose prop write is `p`, where `run` imports an app.js and mounts it.
+fn budget_dir(name: &str, p: &str) -> std::path::PathBuf {
+    let temp = std::env::temp_dir().join(format!("exact-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&temp).unwrap();
     std::fs::copy(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("budget.js"),
@@ -326,7 +327,80 @@ fn emitted_row_graphs_stop_at_the_shared_work_and_depth_limits() {
         temp.join("rt-link.js"),
     )
     .unwrap();
-    std::fs::write(temp.join("rt.js"), "export class Refusal extends Error{};export class EvaluationTrap extends Refusal{};export const DEVELOPMENT_STORE=null,Owner=null,text=String,segmentOf=()=>null,say=console.log,consoleAlert=null;export const h=()=>({}),mount=f=>f({}),P=(e,k,f)=>f(),x_toString=String;").unwrap();
+    std::fs::write(temp.join("rt.js"), format!("export class Refusal extends Error{{}};export class EvaluationTrap extends Refusal{{}};export const DEVELOPMENT_STORE=null,Owner=null,text=String,segmentOf=()=>null,say=console.log,consoleAlert=null;export const h=()=>({{}}),mount=f=>f({{}}),P={p},x_toString=String,x_length=a=>a.length,equal=(a,b)=>a===b;")).unwrap();
+    temp
+}
+
+fn run(dir: &std::path::Path, js: &str) -> String {
+    std::fs::write(dir.join("app.js"), js).unwrap();
+    let out = std::process::Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
+        .args(["-e", "import app from './app.js';app();"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A map or filter on a shared budget is one `$L` call, not the 330-byte loop inline at every
+/// use, and takes the VM's steps: an empty list and a filter that keeps every item are the list
+/// itself, a nested map steps on the same budget, and past the bounds it traps at its own pc.
+#[test]
+fn a_shared_budget_loop_is_one_call_that_steps_as_the_inline_loop() {
+    let dir = budget_dir("shared-loop", "(e,k,f)=>console.log(f())");
+    let shapes = [
+        ("range(n).map(x => x * 2)", "xs.filter(x => x > 3)"),
+        // A nested map: its inner steps count on the outer reader's budget.
+        (
+            "range(n).map(x => range(n).map(y => y).length)",
+            "xs.filter(x => x > 0)",
+        ),
+    ];
+    for (n, nested, want) in [
+        (3, 0, Some("3/1/true/0")),
+        (3, 1, Some("3/3/true/0")),
+        (40000, 0, None),
+        (300, 1, None),
+    ] {
+        let (xs, big) = shapes[nested];
+        let mut plan = contract::compile(&format!("component App\n  derive n = {n}\n  derive xs = {xs}\n  derive big = {big}\n  derive kept = xs.filter(x => x >= 0)\n  derive same = kept.length == xs.length\n  derive empty = range(0).map(x => x).length\n  view\n    text `${{xs.length}}/${{big.length}}/${{same}}/${{empty}}`\n")).unwrap();
+        for row in &mut plan.derives {
+            row.unsettled = true;
+        }
+        let js = crate::emit::emit(&plan, false, false).unwrap().js;
+        assert!(js.contains("$L($budget,"), "{js}");
+        assert!(!js.contains("++$budget.s>65536"), "{js}");
+        let output = run(&dir, &js);
+        match want {
+            Some(want) => assert_eq!(output.trim(), want, "{js}"),
+            None => assert!(output.contains("Trap(IterationLimit { pc:"), "{output}"),
+        }
+    }
+    // Past 64 MiB a result holds, `ValueTooLarge` at the loop's pc, as the inline loop's recount.
+    std::fs::write(
+        dir.join("big.mjs"),
+        "import {$L} from './budget.js';const part = 'x'.repeat(1 << 20);const huge = Array.from({length: 70}, () => part);try { $L({s: 0}, huge, x => x, 9, 1); console.log('no trap'); } catch (x) { console.log(x.message); }",
+    )
+    .unwrap();
+    let out = std::process::Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
+        .arg("big.mjs")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "Trap(ValueTooLarge { pc: 9 })"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn emitted_row_graphs_stop_at_the_shared_work_and_depth_limits() {
+    let temp = budget_dir("row-bounds", "(e,k,f)=>f()");
     for (length, twice) in [(30, true), (65, false)] {
         let mut source = "component App\n  derive d0 = 1\n".to_string();
         for i in 1..length {
@@ -353,23 +427,7 @@ fn emitted_row_graphs_stop_at_the_shared_work_and_depth_limits() {
             .map(|i| i.pc)
             .collect::<Vec<_>>();
         assert!(pcs.iter().all(|pc| *pc > 0));
-        std::fs::write(
-            temp.join("app.js"),
-            crate::emit::emit(&plan, false, false).unwrap().js,
-        )
-        .unwrap();
-        let out =
-            std::process::Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
-                .args(["-e", "import app from './app.js';app();"])
-                .current_dir(&temp)
-                .output()
-                .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let output = String::from_utf8(out.stdout).unwrap();
+        let output = run(&temp, &crate::emit::emit(&plan, false, false).unwrap().js);
         let (kind, bound) = if twice {
             (
                 "CallLimit",

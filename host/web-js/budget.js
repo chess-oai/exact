@@ -124,6 +124,25 @@ export function $x(o, k) {
   for (let i = 0; i < k; i++) { $p(o[i], 1); b += EB; }
   return b;
 }
+/** `map` (`m`) or `filter` of `a` by `f` at `pc` on `budget`'s list steps: code.rs `looped`'s inline loop, step for step. */
+export function $L(budget, a, f, pc, m) {
+  const n = a.length;
+  if (!n) return a;
+  const o = m ? new Array(n) : [];
+  let c = 1, b = 0, e = 0;
+  for (let k = 0; k < n; k++) {
+    if (++budget.s > 65536) throw new Trap("IterationLimit", pc);
+    let v;
+    if (m) o[k] = v = f(a[k], k);
+    else if (f(a[k], k)) o.push(v = a[k]);
+    else continue;
+    if (typeof v === "string") { c++; b += e ? utf8(v) : 3 * v.length; }
+    else if (typeof v === "object" && v !== null) { c += $p(v, e); b += EB; }
+    else c++;
+    if (c > NODES || b > MAX && (e || (e = 1, b = $x(o, m ? k + 1 : o.length)) > MAX)) throw new Trap("ValueTooLarge", pc);
+  }
+  return m || o.length < n ? $m(o, c, b, e) : a;
+}
 /** A `map`'s or `filter`'s result `o`, its extent summed as it was built (code.rs `looped`). */
 export function $m(o, n, b, x) { if (n >= 64) Ext.set(o, [n, b, x]); return o; }
 /** A record or list built at `pc` (`Opcode::Record`, `List`): its parts', or `ValueTooLarge`. */
