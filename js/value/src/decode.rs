@@ -851,25 +851,15 @@ impl Visit for Node<'_> {
         }
         loop {
             let item = if let (Some(shape), Some(fields)) = (inner, dedup_fields) {
-                let Some(start) = items.next_start()? else {
-                    break;
-                };
-                let item = items.visit_at(
-                    start,
-                    ListRecord {
-                        shape,
-                        fields,
-                        flags: self.1,
-                        dedup: &mut dedup_slots,
-                    },
-                )?;
-                if !sized && item.is_ok() && error.is_none() {
-                    sized = true;
-                    let row_len = items.at() - start;
-                    let est = (items.bytes_remaining() / (row_len + 1).max(1)).min(65536);
-                    values.reserve(est);
+                match items.next(ListRecord {
+                    shape,
+                    fields,
+                    flags: self.1,
+                    dedup: &mut dedup_slots,
+                })? {
+                    Some(item) => item,
+                    None => break,
                 }
-                item
             } else if node.needs_tree() {
                 match items.next(Tree)? {
                     Some(tree) => node.decode_lean(&tree),
