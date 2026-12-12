@@ -61,6 +61,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     private var syncYieldReported = false
     /// A pop UIKit committed with no call Exact heard is followed in the next turn (`followPopsNextTurn`).
     var followOwed = false
+    var dispatchingPops: [RouteController] = []
     /// What UIKit reported while it moved a split, for the pass after the move (LLP 1127 D23).
     let splitRest = SplitRest()
     /// A navigation-bar Back tap queued via `UINavigationItem.backAction` awaits its deferred turn.
@@ -1423,9 +1424,8 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
             followPops()
             return
         }
-        for route in poppedByUIKit() where pops(route, on: navigationController) { route.held = false }
-        lastTransition = "completed"
-        goBackFromTop(inspecting: poppingInspectorKey, holdOnRefusal: true)
+        let popped = poppedByUIKit().filter { pops($0, on: navigationController) }
+        dispatchBack(for: popped) { goBackFromTop(inspecting: poppingInspectorKey, holdOnRefusal: true) }
     }
 
     func reset(clearFocus: Bool = true) {

@@ -130,6 +130,48 @@ final class NavigationPopIOSTests: XCTestCase {
         s.session.presenter.navigationHost.setAppDelegate(s.nav, nil)
     }
 
+    /// Session.order can deliver an earlier publication while handling Back.
+    /// Sample UIKit between the two batches so a corrective second pop cannot mask a push.
+    func testAnOlderBatchDuringBackCannotUndoACompletedSwipe() throws {
+        guard hasScene else { throw missing("scene", "UIKit animates a pop only in a window a scene holds") }
+        let s = try stack("pop-older-batch")
+        var pressed: [UInt32] = []
+        s.session.presenter.onPress = { id in
+            pressed.append(id)
+            s.apply([["op": "props", "id": 5, "set": ["navigationTitle": "Older"]]])
+            XCTAssertEqual(s.key, "updates", "the older tree still names Log")
+            s.apply([["op": "children", "id": 1, "ids": [2, 3]], ["op": "destroy", "id": 6], ["op": "destroy", "id": 5],
+                     ["op": "props", "id": 1, "set": ["navigationKey": "updates"]]])
+        }
+        let pop = swipe(s)
+        pop.interaction.finish()
+        pop.interactive = false
+        until("one Back leaves Updates on top") { !pressed.isEmpty && s.nav.transitionCoordinator == nil && s.key == "updates" }
+        XCTAssertEqual(pressed, [6])
+        s.session.presenter.navigationHost.setAppDelegate(s.nav, nil)
+    }
+
+    func testBackThatKeepsTheRouteReleasesThePopAndRestoresItsReplacement() throws {
+        guard hasScene else { throw missing("scene", "UIKit animates a pop only in a window a scene holds") }
+        let s = try stack("pop-back-keeps-route")
+        let host = s.session.presenter.navigationHost
+        var pressed: [UInt32] = []
+        s.session.presenter.onPress = { id in
+            pressed.append(id)
+            guard pressed.count == 1 else { return }
+            s.apply([["op": "create", "id": 11, "kind": "view", "props": ["navigationKey": "log"]], self.frame(11)] + self.back(12, in: 11) + [
+                ["op": "children", "id": 1, "ids": [2, 3, 11]], ["op": "destroy", "id": 6], ["op": "destroy", "id": 5],
+            ])
+            XCTAssertEqual(s.key, "updates")
+            XCTAssertFalse(host.followPops(), "a nested delegate callback cannot send a second Back")
+        }
+        s.nav.popViewController(animated: true)
+        until("the app kept Log") { !pressed.isEmpty && s.nav.transitionCoordinator == nil && s.key == "log" }
+        XCTAssertEqual((s.nav.topViewController as? RouteController)?.node.id, 11)
+        XCTAssertEqual(pressed, [6])
+        XCTAssertFalse(host.hasSelectedRouteInFlight)
+    }
+
     /// Log's key moves while the finger is down (a route that redirects as
     /// it loads): the source rule no longer names it, and the app still goes
     /// back once UIKit's pop is over.

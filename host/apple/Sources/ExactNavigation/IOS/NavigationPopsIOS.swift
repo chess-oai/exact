@@ -72,7 +72,7 @@ extension NavigationHost {
     /// The routes UIKit popped that the router has not followed: committed
     /// pops of routes above their stack's first route.
     func poppedByUIKit() -> [RouteController] {
-        routerStacks.flatMap { $0.dropFirst().filter(committed) }
+        routerStacks.flatMap { $0.dropFirst().filter { committed($0) && !dispatchingPops.contains($0) } }
     }
 
     /// Report the pops UIKit committed to the router, each once. It runs at
@@ -102,22 +102,41 @@ extension NavigationHost {
         // Inside the pass a transition's end follows none of UIKit's pops: the records after it hold theirs, and the
         // pass follows what is left once they are done (`reconcileSplits`)
         if recorded == nil, splitRest.replaying { return false }
-        let popped = recorded?.filter { $0.held && (withDetail || !$0.inStack) } ?? poppedByUIKit()
+        let popped = recorded?.filter { $0.held && !dispatchingPops.contains($0) && (withDetail || !$0.inStack) } ?? poppedByUIKit()
         guard !popped.isEmpty else { return false }
         for route in popped where route.search?.endEditing(completion: { [weak self, weak presenter = livePresenter] in
             guard let self, presenter != nil else { return }
             self.followPops(recorded: recorded, withDetail: withDetail)
         }) == true { return false }
         for shown in popped.compactMap({ $0.lastStack?.topViewController }) { followSelection(showing: shown) }
-        for route in popped { route.held = false }
         guard let top = selectedKey,
               let target = NavigationRules.backTarget(shownKeys: shownKeys, popped: NavigationRules.poppedKeys(Set(popped.map(\.key)), selected: top, inspecting: poppingInspectorKey, shownKeys: shownKeys), selected: top) else {
+            for route in popped { route.held = false }
             presenter.session?.log("navigation: UIKit popped \(popped.map(\.key).joined(separator: ", ")), which leaves the router's selected route \(selectedKey ?? "none") in place; the router's stacks are written back")
             return false
         }
-        lastTransition = "completed"
-        if target.steps == 1 { goBack() } else { goBack(from: top, to: target.to, holdOnRefusal: true) }
+        dispatchBack(for: popped) {
+            if target.steps == 1 { goBack() } else { goBack(from: top, to: target.to, holdOnRefusal: true) }
+        }
+        if pendingSync, !changing { runHeldSync() }
         return true
+    }
+
+    /// Back may drain earlier batches that still select the route UIKit just popped.
+    /// Keep it in flight through those batches and exclude it from a second Back.
+    /// If the app kept the route, restore the declared stack once dispatch returns.
+    func dispatchBack(for popped: [RouteController], _ back: () -> Void) {
+        let start = dispatchingPops.count
+        dispatchingPops.append(contentsOf: popped)
+        lastTransition = "completed"
+        back()
+        guard start < dispatchingPops.count else { return }
+        let shown = Set(routerStacks.joined().map(ObjectIdentifier.init))
+        for route in dispatchingPops[start...] {
+            route.held = false
+            if !route.inStack, shown.contains(ObjectIdentifier(route)) { projectionHeld = true }
+        }
+        dispatchingPops.removeSubrange(start...)
     }
 
     /// Where UIKit and the router disagree while nothing is in flight
@@ -200,6 +219,7 @@ extension NavigationHost {
             if committed(route), let replacement = anew.first(where: { $0.key == route.key && !$0.held }) {
                 replacement.held = true
                 replacement.lastStack = route.lastStack
+                if let index = dispatchingPops.firstIndex(of: route) { dispatchingPops[index] = replacement }
             }
             route.held = false
         }
