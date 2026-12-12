@@ -6,7 +6,7 @@ import { launchModules, moduleRoster } from '../../scripts/launch-modules.mjs';
 import { WEB_AUTH_CALLBACK, authCallbackPath } from '../../scripts/links.mjs';
 import { cargoEnvironment, checkModuleRoster, hatchWords, injectedProfiles, moduleDirectory, readManifest, resolveApp, webAppManifest, webToolchainEnv } from '../../scripts/app.mjs';
 import { webRendererHost, rustDataOf } from '../../scripts/app-shells.mjs';
-import { namesApp } from '../../scripts/variants.mjs';
+import { claimVariant, namesApp } from '../../scripts/variants.mjs';
 import { runnerOwnedSource } from '../../scripts/source-compat.mjs';
 import { webIconLinks, webThemeColors } from '../../scripts/app-icons.mjs';
 import { webAudioSession, webCspFile, webHead } from '../../scripts/web-head.mjs';
@@ -73,7 +73,7 @@ const rawOutput = pathOption('--out') ?? webBuildPath(callerCwd, defaultOut), ou
 requireWebOutput(output, inputFlags);
 // Before anything reads a package: the dev loop runs this build directly, not through resolveApp (#115).
 try { installedFileDependencies(appDir); } catch (error) { await fail(`error: ${error.message}`, 1); }
-const manifest = readManifest(appDir, app);
+const manifest = claimVariant(appDir, () => readManifest(appDir, app));
 const servedFrame = frame && args.includes('--serve-frame');
 const siteBase = servedFrame ? frameURL(basename(frame, '.contract')) + '/' : manifest.host?.web?.base ?? "/";
 if (siteBase !== "/" && planPath) throw new Error("host.web.base: native update bakes require /; build the standalone JS site without --plan");
@@ -116,8 +116,8 @@ mkdirSync(gen);
 const planFile = resolve(gen, 'app.plan'), input = planPath ? planFile : contractPath ?? resolve(appDir, 'app.contract');
 const manifestNotes = [];
 // The selected variant's name and icons (LLP 1030.008 D9); its development store is its own.
-const selected = manifest.variants ? readManifest(appDir, app) : manifest, resolvedAppId = opt('--resolved-app-id') ?? selected.app.id, runtimeAppId = production ? selected.app.id : resolvedAppId;
-const webManifest = webAppManifest(selected, selected.app?.name ?? selected.name, manifestNotes, appDir);
+const resolvedAppId = opt('--resolved-app-id') ?? manifest.app.id, runtimeAppId = production ? manifest.app.id : resolvedAppId;
+const webManifest = webAppManifest(manifest, manifest.app?.name ?? manifest.name, manifestNotes, appDir);
 if (manifestNotes.length) await flushOut(process.stdout, `${manifestNotes.join('\n')}\n`);
 // Rust data: the app's own module (`rust.module`), or a module generated
 // from the source app.json's `rust.data` names (host/web-js/module.mjs).
@@ -220,7 +220,7 @@ const rustMissing = async (error) => { if (!error.rustMissing) throw error; cons
 let compiler;
 try { compiler = runtimeCtx.compiler ?? webCompiler(checkOnly ? { sayKept() {} } : undefined); } catch (error) { await rustMissing(error); }
 let planCosts = ''; // the compiler's line of plan code by component, for the size warning at the end
-const webTarget = !args.includes('--native') && targetsWeb(selected, appDir);
+const webTarget = !args.includes('--native') && targetsWeb(manifest, appDir);
 const entryArgs = planPath ? ['--entries', resolve(gen, 'entry-plans')] : [];
 async function compilePlan(undrawn, source = input, answers = null, writeTypes = appTypes) {
   rmSync(resolve(gen, 'canvas2d.flag'), { force: true });
@@ -318,7 +318,7 @@ if (ts && unregistered.length && !captured.facts.exported.includes('draw')) {
 let serverApp = './app.js';
 if (rust && !planPath) {
   const baked = await bakeRustPlan({
-    app, planFile, gen, out, builtModule, selected, runtimeAppId,
+    app, planFile, gen, out, builtModule, selected: manifest, runtimeAppId,
     production, devReload, mixed, rustSources, tsStage, version,
   }).catch(rustMissing);
   if (baked) {
@@ -449,10 +449,9 @@ async function typecheck(checking) {
   // The bake's optional data exports (js/bake/src/lib.rs `OPTIONAL_ENTRY`).
   // The web host supplies its own Canvas 2D seam.
   const optional = "import type { Overlay } from './app.contract.d.ts';\ntype Optional<K extends string> = K extends keyof typeof app ? (typeof app)[K] : undefined;\nexport const overlay: Overlay | undefined = (app as { overlay?: unknown }).overlay as Optional<'overlay'>;\nexport const tools = (app as { tools?: unknown }).tools as Optional<'tools'>;\n";
-  const id = runtimeAppId; // The page's id is the resolved app id; app.ts's own is checked against it below.
   if (fixture) writeFileSync(pageAppTs, frameAnswer(fixture, answerType));
   const provider = fixture ? './__exact_frame' : './app';
-  writeFileSync(resolve(stage, '__exact_entry.ts'), `import * as app from '${provider}';\n${answerType}\nexport const appId: string = ${JSON.stringify(id)};\nexport const grants: string = app.grants;\nexport const answer: TypeScriptAnswer = app.answer;\n` + optional
+  writeFileSync(resolve(stage, '__exact_entry.ts'), `import * as app from '${provider}';\n${answerType}\nexport const appId: string = ${JSON.stringify(runtimeAppId)};\nexport const grants: string = app.grants;\nexport const answer: TypeScriptAnswer = app.answer;\n` + optional
     + "export const draw: ((...call: never) => unknown) | undefined = (app as { draw?: unknown }).draw as Optional<'draw'>;\nexport const surfaces = (app as { surfaces?: unknown }).surfaces as Optional<'surfaces'>;\n");
   if (real !== tsStage) throw new Error(`the TypeScript stage moved: ${real}`);
   const { rolldown } = await import('rolldown');
@@ -541,7 +540,7 @@ const grants = ts ? tsModule.grants : '';
 // bake/src/receipt.rs), refused here as well, so the web loop fails where a
 // native build would (files diary F13).
 if (ts) {
-  const resolved = runtimeAppId === selected.app.id ? selected : { ...selected, app: { ...selected.app, id: runtimeAppId } };
+  const resolved = runtimeAppId === manifest.app.id ? manifest : { ...manifest, app: { ...manifest.app, id: runtimeAppId } };
   const problems = [
     ...['__exact_backend_source.json', '__exact_backend.json', '__exact_code_warnings.json', '__exact_packages.json', '__exact_entry.ts', '__exact_tsconfig.json', '__exact_config.mjs', '__exact_binding.mjs', '__exact_env.mjs', '__exact_launch_setting.mjs', '__exact_portable.mjs', '__exact_facts.mjs', '__exact_grants.json', '__exact_env.json', '__exact_env_values.json', '__exact_paths.json', '__exact_declarations.json', '__exact_canvas.js', '__exact_canvas.d.ts', 'app.js']
       .filter(name => existsSync(resolve(appDir, name))).map(name => `${name} is reserved for the producer`),
