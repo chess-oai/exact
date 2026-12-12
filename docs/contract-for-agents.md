@@ -11027,9 +11027,14 @@ under a loaded library or unparsed package namespace keep their own diagnostics.
 A component's argument may hold a token among other words
 (`Card(shadow="0 1px 3px var(--ink)")`, where `Card` writes
 `box-shadow=shadow`): the row reads it as the same value written in the row,
-and a text that shows `shadow` shows it as written. The build reads a `var()`
-only where it finds the row: one among other words that a state or a `fn`
-carries there is not read.
+and a text that shows `shadow` shows it as written. A `state`, a `derive` or a
+`fn`'s result that a style row reads carries its `var()`s the same way
+(`state shadow = "0 1px 3px var(--ink)"`, and an action's assignment to it).
+When a `derive` or `fn` holding a `var()` among other words is also read
+outside a style value (for example in text, a comparison, a condition, or a
+non-style attribute or argument), those reads keep the value as written. A
+`state` also read outside a style value is not carried: its row gets the
+`var()` as written, and the build does not check the name.
 A package that is `"private": true` and ships a design is a library (LLP
 1139): each component its entry declares or re-exports is held to its rules.
 Its spacing, corner and colour rows (a shorthand's each side; `border`'s

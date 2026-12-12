@@ -1096,7 +1096,11 @@ document when it names a file whose name ends, whatever its case, in a suffix
 other argument is a location. Relative paths resolve in the launching
 process's working directory. Each document is delivered to the `open-file`
 field once the app's data is active, and a later launch of a `keepRunning` app
-hands its location and documents to the running one.
+hands its location and documents to the running one. When `file_handlers` name
+at least one MIME type in `accept`, the `<app id>.desktop` entry the Linux build
+writes beside the executable lists those types in `MimeType` and passes opened
+files or folders on its `Exec` line (`%U`). Once that entry is installed, the
+desktop offers the app for those types.
 
 Widget entries are top-level `app.json` `widgets` rows. For example:
 
