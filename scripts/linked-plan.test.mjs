@@ -1,6 +1,7 @@
 // Package and linked-bake freshness (scripts/linked-plan.mjs, scripts/cargo-dep-info.mjs and agent-launch.mjs
 // `receiptChanges`): what a watched package directory, an optional design and a linked bake's inputs make stale.
-import { afterEach, beforeEach, test, expect, setSystemTime } from 'bun:test';
+import { afterEach, beforeEach, test, expect, setSystemTime, spyOn } from 'bun:test';
+import * as fs from 'node:fs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -26,7 +27,7 @@ test('package directory freshness ignores tests and keeps production entries and
     const old = new Date(0), built = new Date(Date.now() + 60_000), edited = new Date(+built + 60_000);
     const write = (path, text = '') => { mkdirSync(dirname(path), {recursive:true}); writeFileSync(path, text); utimesSync(path, old, old); };
     const source = resolve(pkg, 'src/index.ts'), manifest = resolve(pkg, 'package.json'), drive = resolve(pkg, 'test/drives.mjs');
-    write(source); write(manifest, '{}'); write(drive); write(resolve(app, 'app.json'), '{}');
+    write(source); write(manifest, '{"name":"photos"}'); write(drive); write(resolve(app, 'app.json'), '{}');
     const fixture = {dir:app, workspace:dir, target:resolve(app, 'target'), manifest:{}, crate:()=>'native-apple'};
     const changed = () => receiptChanges(receipt, fixture).map(path => resolve(import.meta.dir, '..', path));
     const watched = paths => watchedNewer(+built, paths).map(path => resolve(import.meta.dir, '..', path));
@@ -94,7 +95,7 @@ test.each(['create tests', 'remove tests', 'edit tests', 'add test file', 'remov
       const old = new Date(0), built = new Date(Date.now() - 60_000);
       mkdirSync(pkg, {recursive:true}); mkdirSync(app);
       for (const path of [source, make, resolve(pkg, 'package.json'), resolve(app, 'app.json')]) {
-        writeFileSync(path, '{}'); utimesSync(path, old, old);
+        writeFileSync(path, path === resolve(pkg, 'package.json') ? '{"name":"photos"}' : '{}'); utimesSync(path, old, old);
       }
       if (mode === 'remove tests') mkdirSync(resolve(pkg, 'test'));
       if (['edit tests', 'add test file', 'remove test file'].includes(mode)) {
@@ -281,7 +282,13 @@ test.skipIf(process.platform === 'win32')('a linked bake reuses an absent packag
     const bake = () => bakeOutside({dir, name:'fixture'}, 'macos', 'target', env);
     bake(); expect(existsSync(resolve(baked, 'runs'))).toBe(false);
     writeFileSync(design, 'design'); utimesSync(design, new Date(0), new Date(0));
-    bake(); expect(readFileSync(resolve(baked, 'runs'), 'utf8')).toBe('baked\n');
+    // Read once to detect the edit and once to check the input stayed put through the bake.
+    const reads = spyOn(fs, 'readFileSync');
+    try {
+      bake();
+      expect(reads.mock.calls.filter(([path]) => path === design)).toHaveLength(2);
+    } finally { reads.mockRestore(); }
+    expect(readFileSync(resolve(baked, 'runs'), 'utf8')).toBe('baked\n');
     bake(); expect(readFileSync(resolve(baked, 'runs'), 'utf8')).toBe('baked\n');
     rmSync(design);
     bake(); expect(readFileSync(resolve(baked, 'runs'), 'utf8')).toBe('baked\nbaked\n');

@@ -211,7 +211,6 @@ function inputDigests(paths, dir, env, {since = Infinity, known = new Set(), out
   }));
 }
 const digestOf = inputs => [...inputs.values()].includes(null) ? null : createHash('sha256').update(JSON.stringify([...inputs])).digest('hex');
-const inputDigest = (paths, dir, env, options) => digestOf(inputDigests(paths, dir, env, options));
 
 /** The linked plan and its compatibility receipt, plus the Android image's module pair when present. */
 export function linkedBakeBlobs(dir, {android}) {
@@ -263,13 +262,6 @@ function fileClock(dir) {
   try { return statSync(stamp).ctimeMs; } finally { rmSync(stamp, { force: true }); }
 }
 
-/** Whether the linked output and its inputs still match the bake's record. */
-function fresh(record, dir, env, tool, outputs, android, snapshots) {
-  if (record?.version !== 2 || record.tool !== tool || !record.pair || record.pair !== pairOf(dir, android)) return false;
-  if (Object.entries(record.env).some(([name, value]) => (env[name] ?? null) !== value)) return false;
-  return record.digest != null && record.digest === inputDigest(record.paths, dir, env, {outputs, snapshots});
-}
-
 function writeInputs(at, record) {
   writeFileSync(`${at}.${process.pid}.tmp`, JSON.stringify(record));
   renameSync(`${at}.${process.pid}.tmp`, at);
@@ -307,18 +299,21 @@ export function bakeOutside(app, platform, target, env, prepareRust, { cargoArgs
   // one line where the first was, as `contract build` says them (18 of them every euxy build).
   const warn = (warnings) => { for (const line of bakeWarnings(app.name, warnings ?? [])) console.error(line); };
   let record = null; try { record = JSON.parse(readFileSync(at, 'utf8')); } catch { /* none yet */ }
+  const cargoOutput = resolve(dir, 'rust-output.txt');
+  const previousOutput = rust && !record?.paths ? readFileSync(cargoOutput, 'utf8') : '';
+  const watched = record?.paths ?? cargoInputPaths(previousOutput, cwd);
+  const reusable = record?.version === 2 && record.digest != null && record.tool === tool && record.pair && record.pair === pairOf(dir, android)
+    && Object.entries(record.env).every(([name, value]) => (runEnv[name] ?? null) === value);
+  // The scan that detects an edit also supplies the pre-bake digests.
   const snapshots = new Map();
-  if (fresh(record, dir, runEnv, tool, outputs, android, snapshots)) {
+  const before = inputDigests(watched, dir, runEnv, {outputs, snapshots:reusable ? snapshots : undefined});
+  if (reusable && record.digest === digestOf(before)) {
     const watchedDirectories = [...snapshots.values()];
     if (JSON.stringify(watchedDirectories) !== JSON.stringify(record.watchedDirectories)) writeInputs(at, {...record, watchedDirectories});
     warn(record.warnings);
     return dir;
   }
   snapshots.clear();
-  const cargoOutput = resolve(dir, 'rust-output.txt');
-  const previousOutput = rust && !record?.paths ? readFileSync(cargoOutput, 'utf8') : '';
-  const watched = record?.paths ?? cargoInputPaths(previousOutput, cwd);
-  const before = inputDigests(watched, dir, runEnv, {outputs});
   rmSync(at, { force: true });
   const started = Date.now(), since = fileClock(dir);
   const r = spawnSync(executable, args, { cwd, env: runEnv, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -504,7 +499,7 @@ export function recordRustBake(env, outputs = [], workspace) {
     ...(workspace ? {link:androidLinkDigest(output, baker.cwd)} : {}),
     env: Object.fromEntries(said('rerun-if-env-changed').map(name => [name, runEnv[name] ?? null])),
     // Cargo's bootstrap predates this call: never certify inputs changed since its read.
-    paths, digest:inputDigest(paths, dir, runEnv, {since:baker.since ?? baker.started, outputs, snapshots}), missing: paths.filter(path => !existsSync(path)), watchedDirectories:[...snapshots.values()] };
+    paths, digest:digestOf(inputDigests(paths, dir, runEnv, {since:baker.since ?? baker.started, outputs, snapshots})), missing: paths.filter(path => !existsSync(path)), watchedDirectories:[...snapshots.values()] };
   writeInputs(at, record);
 }
 

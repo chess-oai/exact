@@ -1119,14 +1119,14 @@ export function completeBuild(app, platform, target, graph, messages, roots, env
     }
     builders.push({package:pkg.name,role,cfgs:m.cfgs,environment:orderedBuild(environment),libraries:m.linked_libs,env:m.env.filter(([key])=>!key.startsWith('EXACT_')).map(normalizeEnv)});
   }
-  // A linked-plan bake (`take_linked`, bake/src/link.rs) keeps its directives in `<baked>/rust-output.txt` and strips
-  // non-warning lines from Cargo's stdout on Apple (and `bakeOutside` updates only that file on manifest edits).
+  // A linked Rust bake forwards only warnings to Cargo on Apple. `bakeOutside` refreshes its own stdout on edits.
   const bakedOutput = resolve(baked) !== rootOutput && resolve(baked, 'rust-output.txt');
   if (bakedOutput && existsSync(bakedOutput)) {
     let base = dirname(graph.root.manifest_path);
-    const registry = resolve(baked, 'rust-baker.json');
+    const registry = resolve(baked, 'rust-baker.json'), output = readFileSync(bakedOutput, 'utf8');
+    if (dataCrate) captureBake?.(baked, output, compat.embedded?.plan?.sha256);
     if (existsSync(registry)) try { base = JSON.parse(readFileSync(registry, 'utf8')).cwd || base; } catch { /* fall back to root manifest dir */ }
-    for (const line of readFileSync(bakedOutput, 'utf8').split(/\r?\n/)) {
+    for (const line of output.split(/\r?\n/)) {
       const match = /^cargo::?metadata=exact-compat-input=(.*)$/.exec(line);
       if (!match) continue;
       const path = resolve(base, match[1]);

@@ -1,7 +1,7 @@
 // Cargo's exact unit dep-info, including the nightly's copied products.
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { EXE } from './paths.mjs';
+import { EXE, within } from './paths.mjs';
 import { basename, dirname, extname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
 import { existsSync, lstatSync, mkdirSync, statSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -42,7 +42,14 @@ function watchedPackage(path) {
 }
 
 /** Resolve output aliases once for a collection of compiler inputs. */
-export const outputRoots = (outputs = []) => [...new Set(outputs.filter(Boolean).map(path => outputPath(resolve(path))))];
+export function outputRoots(outputs = []) {
+  // One Cargo target can cover hundreds of build script outputs. Resolve links before dropping descendants.
+  const roots = [];
+  for (const path of outputs.filter(Boolean).map(path => outputPath(resolve(path))).sort((a, b) => a.length - b.length)) {
+    if (!roots.some(root => within(root, path))) roots.push(path);
+  }
+  return roots;
+}
 
 /** Explicit package watches keep installed sources; incidental tool trees and actual outputs stay excluded. */
 export function watchOutput(outputs = [], inputs = [], roots = outputRoots(outputs)) {
@@ -60,14 +67,17 @@ export function watchOutput(outputs = [], inputs = [], roots = outputRoots(outpu
     if ((directory && toolDirectory(name)) || name === '.git' || name.startsWith('.exact-js-bake-')
       || appOutput(path, directory)) return true;
     let real; try { real = outputPath(path); } catch { real = resolve(path); }
-    const source = packages.find(root => under(root.path, resolve(path)) && under(root.real, real))?.real;
+    const absolute = resolve(path);
     // Installed packages keep their node_modules ancestors; tool directories
     // inside the package and aliases into other tool outputs remain excluded.
-    for (let at = real, isDir = directory; dirname(at) !== at && !under(at, resolve(path)); at = dirname(at), isDir = true) {
-      const installed = basename(at) === 'node_modules' && source && under(at, source);
-      if ((isDir && toolDirectory(basename(at)) && !installed) || appOutput(at, isDir)) return true;
+    for (let at = real, isDir = directory; dirname(at) !== at && !within(at, absolute); at = dirname(at), isDir = true) {
+      if (basename(at) === 'node_modules') {
+        const source = packages.find(root => within(root.path, absolute) && within(root.real, real));
+        if (source && within(at, source.real)) continue;
+      }
+      if ((isDir && toolDirectory(basename(at))) || appOutput(at, isDir)) return true;
     }
-    return (directory && toolDirectory(basename(real))) || appOutput(real, directory) || roots.some(root => under(root, real));
+    return (directory && toolDirectory(basename(real))) || appOutput(real, directory) || roots.some(root => within(root, real));
   };
 }
 
@@ -303,7 +313,7 @@ function digestWatches(paths, roots, { inventory = false, since = Infinity, snap
   let stable = true;
   const changed = info => { if (info.ctimeMs >= since) stable = false; };
   const row = (...values) => hash.update(JSON.stringify(values) + '\n');
-  const visit = (path, top = false, atRoot = false, output = watchOutput([], [path], roots), entry = {}) => {
+  const visit = (path, top = false, atRoot = false, output, entry = {}) => {
     let info, link;
     try {
       info = lstatSync(path);
@@ -319,13 +329,13 @@ function digestWatches(paths, roots, { inventory = false, since = Infinity, snap
       }
       if (inventory && atRoot && basename(path).startsWith('.') && info.isDirectory()) return;
       const real = realpathSync(path);
-      if (roots.some(root => under(root, real))) { if (!inventory) row(path, 'output'); return; }
+      if (roots.some(root => within(root, real))) { if (!inventory) row(path, 'output'); return; }
       entry.directory = info.isDirectory();
       changed(info);
       if (link) changed(link);
       if (info.isDirectory()) {
         if (ancestors.has(real)) { row(path, 'cycle'); return; }
-        const names = inventory ? readdirSync(path).sort() : directoryInputNames(path, output);
+        const names = inventory ? readdirSync(path).sort() : directoryInputNames(path, output ??= watchOutput([], [path], roots));
         if (!inventory) row(path, 'directory', names);
         const via = snapshots ? watchLinkTrace(path) : undefined;
         const snapshot = {path, ...(via ? {via} : {}), ...(link ? {link:entry.link} : {}), entries:[]};
@@ -955,22 +965,21 @@ export const sourcePath = (path, platform = process.platform) => platform === 'w
 /** The dep-info Cargo writes beside binary `product`: `<name>.d`, beside
  * `<name>` or `<name>.exe` alike. */
 export const depInfoOf = (product) => product.replace(/\.exe$/i, '') + '.d';
+// One read per directory for a freshness check. The next check must see manifest edits.
+function cargoManifest(dir, manifests) {
+  if (!manifests.has(dir)) {
+    const path = resolve(dir, 'Cargo.toml');
+    manifests.set(dir, existsSync(path) ? Bun.TOML.parse(readFileSync(path, 'utf8')) : null);
+  }
+  return manifests.get(dir);
+}
 /** The package directory of a source a dep-info lists: the nearest ancestor
  * holding a `[package]` `Cargo.toml` (skipping workspace-only manifests and
  * build-script outputs under `build/.../out/`). */
 export function crateDir(file, manifests = new Map()) {
   if (buildScriptDir(file)) return null;
   for (let at = dirname(resolve(file)); ; at = dirname(at)) {
-    const manifest = resolve(at, 'Cargo.toml');
-    if (!manifests.has(manifest)) {
-      let hasPackage = false;
-      if (existsSync(manifest)) {
-        try { hasPackage = Boolean(Bun.TOML.parse(readFileSync(manifest, 'utf8'))?.package); }
-        catch { hasPackage = false; }
-      }
-      manifests.set(manifest, hasPackage);
-    }
-    if (manifests.get(manifest)) return at;
+    if (cargoManifest(at, manifests)?.package) return at;
     if (at === dirname(at)) return null;
   }
 }
@@ -980,20 +989,15 @@ export const buildScriptDir = file => /^(.*[\\/]build[\\/][^\\/]+(?:[\\/][0-9a-f
 export const buildScriptOutput = dir => [resolve(dir, 'run/stdout'), resolve(dir, 'output')].find(existsSync) ?? resolve(dir, 'run/stdout');
 
 /** Manifests and locks are Cargo inputs even though rustc does not list them. */
-function manifestInputs(dirs) {
-  const inputs = new Set(), manifests = new Map();
-  const manifest = dir => {
-    const path = resolve(dir, 'Cargo.toml');
-    if (!manifests.has(path)) manifests.set(path, existsSync(path) ? Bun.TOML.parse(readFileSync(path, 'utf8')) : null);
-    return manifests.get(path);
-  };
+function manifestInputs(dirs, manifests) {
+  const inputs = new Set();
   for (const dir of dirs) {
     inputs.add(resolve(dir, 'Cargo.toml'));
     let workspace = dir;
-    const declared = manifest(dir)?.package?.workspace;
+    const declared = cargoManifest(dir, manifests)?.package?.workspace;
     if (declared) workspace = resolve(dir, declared);
     else for (let at = dir; ; at = dirname(at)) {
-      if (manifest(at)?.workspace) { workspace = at; break; }
+      if (cargoManifest(at, manifests)?.workspace) { workspace = at; break; }
       if (at === dirname(at)) break;
     }
     inputs.add(resolve(workspace, 'Cargo.toml'));
@@ -1012,10 +1016,10 @@ export function fresh(product, dep, also = []) {
     const files = text.slice(text.indexOf(': ') + 2).trim().split(/(?<!\\)\s+/).map(f => f.replace(/\\ /g, ' '));
     // A build script's relative paths are its package's: the package is
     // found by name among the crate roots the dep-info lists.
-    const roots = new Map(), packageManifests = new Map();
+    const roots = new Set(), packageManifests = new Map();
     for (const f of files) {
       const dir = crateDir(f, packageManifests);
-      if (dir && !roots.has(dir)) roots.set(dir, /^name\s*=\s*"([^"]+)"/m.exec(readFileSync(resolve(dir, 'Cargo.toml'), 'utf8'))?.[1]);
+      if (dir) roots.add(dir);
     }
     const built = statSync(product).mtimeMs;
     // A build that backdates `product` to its start still lets build scripts write
@@ -1025,16 +1029,17 @@ export function fresh(product, dep, also = []) {
     // A directory is watched whole, as Cargo scans one.
     const newerThan = (f, limit) => { const st = statSync(f); return st.mtimeMs > limit || (st.isDirectory() && readdirSync(f).some(n => newerThan(resolve(f, n), limit))); };
     const newer = f => newerThan(f, built);
-    if ([...also, ...manifestInputs(roots.keys())].some(newer)) return false;
-    const byName = new Map([...roots].map(([dir, name]) => [name, dir]));
-    const rerun = [];
+    if ([...also, ...manifestInputs(roots, packageManifests)].some(newer)) return false;
+    const byName = Map.groupBy(roots, dir => packageManifests.get(dir).package.name);
     for (const o of new Set(files.map(buildScriptDir).filter(Boolean))) {
-      const name = /[\\/]build[\\/](.+?)(?:-[0-9a-f]{16}|[\\/][0-9a-f]{16})$/.exec(o)?.[1];
-      const dir = byName.get(name);
+      const name = /[\\/]build[\\/]([^\\/]+?)(?:-[0-9a-f]{16}|[\\/][0-9a-f]{16})$/.exec(o)?.[1];
+      const dirs = byName.get(name);
       const output = buildScriptOutput(o);
-      for (const m of readFileSync(output, 'utf8').matchAll(/^cargo:(?::)?rerun-if-changed=(.+)$/gm)) rerun.push(resolve(dir, m[1]));
+      for (const [, path] of readFileSync(output, 'utf8').matchAll(/^cargo:(?::)?rerun-if-changed=(.+)$/gm)) {
+        if (isAbsolute(path) ? newer(path) : !dirs || dirs.some(dir => newer(resolve(dir, path)))) return false;
+      }
     }
-    return !rerun.some(newer) && !files.some(f => newerThan(f, buildScriptDir(f) ? finished : built));
+    return !files.some(f => newerThan(f, buildScriptDir(f) ? finished : built));
   } catch { return false; }
 }
 

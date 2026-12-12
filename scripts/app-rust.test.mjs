@@ -381,6 +381,9 @@ test.skipIf(process.platform !== 'darwin')('a generated Rust app\'s Apple build 
   const scratch = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-linked-rust-'))), dir = resolve(scratch, 'linked-rust-fixture');
   try {
     createApp(dir, { rust: true, title: 'Linked Rust Fixture', with: ['macos'] });
+    mkdirSync(resolve(dir, 'modules/apple'), { recursive: true });
+    writeFileSync(resolve(dir, 'modules/apple/Marker.swift'), 'let exactModule: ExactModule.Type = Marker.self\nfinal class Marker: ExactModule {}\n');
+    writeFileSync(resolve(dir, 'app.forma'), 'forma demo\n\ntheme\n  station.mark = #0077cc\n');
     const env = { ...process.env, EXACT_APP_DIR: dir, CARGO_TARGET_DIR: resolve(scratch, 'target'), EXACT_UPDATE_TRUST: 'development' };
     const path = resolve(dir, 'app.contract');
     // What building after `edit` compiled, and whether it built.
@@ -399,6 +402,9 @@ test.skipIf(process.platform !== 'darwin')('a generated Rust app\'s Apple build 
     assert.ok(built.ok, built.said);
     assert.deepEqual([built.archive, built.data], [false, false], 'a view edit compiles no Rust');
     assert.ok(linkedPlan().includes('Edited title'), 'the linked plan is the edited one');
+    const names = new Bun.Glob('target/clients/**/link/forma.swift').scanSync({ cwd: scratch, absolute: true }).next().value;
+    assert.ok(names, 'the Swift module uses private bindings from the linked bake without running the CLI again');
+    assert.match(readFileSync(names, 'utf8'), /stationMark/);
     built = build(text => text.replace('shape Greeting', 'shape Extra\n  value: number\n\nshape Greeting'));
     assert.ok(built.ok, built.said);
     assert.equal(built.data, true, 'a shape edit compiles the data crate the bake runs');

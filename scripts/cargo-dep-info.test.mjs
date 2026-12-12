@@ -1,15 +1,37 @@
-import { test } from 'bun:test';
+import { spyOn, test } from 'bun:test';
 import assert from 'node:assert/strict';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import * as fs from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { buildScriptOutput, crateDir, fresh, freshCompiler, generatedBinding, refreshWorkspaceBindings, unitDepInfo } from './cargo-dep-info.mjs';
+import { buildScriptOutput, crateDir, fresh, freshCompiler, generatedBinding, outputRoots, refreshWorkspaceBindings, unitDepInfo, watchedDigest, watchOutput } from './cargo-dep-info.mjs';
 
 function makeCase(fn) {
   const root = mkdtempSync(resolve(tmpdir(), 'exact-dep-info-'));
   try { fn(root); }
   finally { rmSync(root, { recursive: true, force: true }); }
 }
+
+test('build script outputs collapse under the target after resolving their links', () => makeCase(root => {
+  const target = resolve(root, 'build'), outside = resolve(root, 'build-other'), link = resolve(target, 'linked');
+  mkdirSync(target); mkdirSync(outside);
+  symlinkSync(outside, link, 'junction');
+  const outputs = [resolve(target, 'unit/out'), link, target, target];
+  assert.deepEqual(outputRoots(outputs), [realpathSync(target), realpathSync(outside)]);
+  const skip = watchOutput(outputs);
+  assert.ok(skip(resolve(outside, 'generated.rs'), false));
+  assert.ok(!skip(resolve(root, 'build-tools/lib.rs'), false));
+}));
+
+test('a watched file needs no package lookup', () => makeCase(root => {
+  const file = resolve(root, 'view.contract');
+  writeFileSync(file, 'label');
+  const exists = spyOn(fs, 'existsSync');
+  try {
+    watchedDigest([file], []);
+    assert.ok(!exists.mock.calls.some(([path]) => path === resolve(file, 'package.json')));
+  } finally { exists.mockRestore(); }
+}));
 
 test('unitDepInfo keeps crate names starting with lib intact for non-lib-prefixed outputs', () => {
   for (const [ext, prefix] of [['.so', 'lib'], ['.dylib', 'lib'], ['.a', 'lib'], ['.rlib', 'lib'], ['.rmeta', 'lib'], ['.dll', ''], ['.wasm', ''], ['.lib', ''], ['', '']]) {
