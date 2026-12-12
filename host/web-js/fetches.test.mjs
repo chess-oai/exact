@@ -13,7 +13,7 @@ import { runtimeSource, stageHostHelpers } from '../web/tests/stand-ins.mjs';
 const root = resolve(import.meta.dir, '../..');
 // `net.fetch http://127.0.0.1:9`, as the compiler normalizes it (exact-web-js `normalize-grants`).
 const GRANT = { entries: [[1, 'net.fetch http://127.0.0.1:9', ['fetch', 'http', '127.0.0.1', 9], null]], error: null, seal: 'e1b17172201a49fa', version: 1 };
-const ROW = ['GET', 'http://127.0.0.1:9/forecast?q={q}', 'http://127.0.0.1:9', ['q'], [], '', '', '/current', ['s'], { temperature_2m: 'n' }, GRANT];
+const ROW = ['GET', 'http://127.0.0.1:9/forecast?q={q}', 'http://127.0.0.1:9', ['q'], [], '', '', '/current', ['s'], { temperature_2m: 'n', hourly: ['[', 'n'] }, GRANT];
 const browserFetch = globalThis.fetch;
 let dir, data, tsFetch, sent = [], answers = [];
 beforeAll(async () => {
@@ -50,8 +50,8 @@ test('the app asks a loopback endpoint; a tool asking it is refused before it is
   expect(sent).toEqual([['http://127.0.0.1:9/forecast?q=a%20b', 'follow']]);
   // Out until it settles, as a TypeScript source's fetch is (held.js `answersAtWork`).
   expect(asked.call.plain).toBe(1);
-  answers.shift()(Response.json({ current: { temperature_2m: 12.5, time: 'now' } }));
-  expect(await asked).toEqual([12.5]);
+  answers.shift()(Response.json({ current: { temperature_2m: 12.5, hourly: [0, -3, 12.5], time: 'now' } }));
+  expect(await asked).toEqual([12.5, [0, -3, 12.5]]);
   expect(asked.call.plain).toBe(0);
 
   globalThis.asker = 'tool';

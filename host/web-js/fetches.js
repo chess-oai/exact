@@ -37,14 +37,12 @@ const kind = j => j === null ? "null" : Array.isArray(j) ? "an array" : typeof j
  * `none` for an option; as js/value's `project_json`. */
 function project(j, t, at = "") {
   const fail = want => { throw shaped(`${at ? `field \`${at}\`: ` : ""}expected ${want}, got ${kind(j)}`); };
-  if (typeof t === "string") {
-    if (t === "n") return typeof j === "number" && Number.isFinite(j) ? j : fail("a number");
-    if (t === "b") return typeof j === "boolean" ? j : fail("a bool");
-    if (t === "s") return typeof j === "string" ? j : fail("a string");
-    return j === null ? null : fail("null");
-  }
-  if (Array.isArray(t) && t[0] === "?") return j === null || j === undefined ? null : project(j, t[1], at);
-  if (Array.isArray(t) && t[0] === "e") return typeof j === "string" ? j : fail("a string");
+  if (t === "n") return Number.isFinite(j) ? j : fail("a number");
+  if (t === "b") return typeof j === "boolean" ? j : fail("a bool");
+  if (t === "s" || Array.isArray(t) && t[0] === "e") return typeof j === "string" ? j : fail("a string");
+  if (typeof t === "string") return j === null ? null : fail("null");
+  if (Array.isArray(t) && t[0] === "?") return j == null ? null : project(j, t[1], at);
+  if (Array.isArray(t) && t[1] === "n" && Array.isArray(j) && j.every(Number.isFinite)) return j;
   if (Array.isArray(t)) return Array.isArray(j) ? j.map(x => project(x, t[1], at)) : fail("an array");
   if (j === null || typeof j !== "object" || Array.isArray(j)) fail("an object");
   return Object.keys(t).map(f => {
