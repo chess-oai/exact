@@ -1,9 +1,9 @@
 // LLP 1075.003 §3.7: both panels draw their tab's stack, so each tab is a
 // navigation controller from launch (TabStacksIOSTests). Barless's root shows
 // no bar until `titled` gives it a level-1 heading. Open Two pushes Detail
-// and More in one batch. Titled starts with a bar. Bump changes a text no tab
-// shows, Rename the Titled tab's own: a tab's face is read again only after
-// the second (NavigationTabsIOSTests). Detail in Barless, from Titled,
+// and More in one batch. Titled starts with a bar. Title shows a route heading,
+// and Rename changes the Titled tab’s text. Only Rename needs a new tab
+// face (NavigationTabsIOSTests). Detail in Barless, from Titled,
 // selects Barless and pushes onto it in one update.
 routes nav
   tab barless "/"
@@ -13,7 +13,6 @@ routes nav
 
 component BarlessTab
   state titled = false
-  state bumps = 0
   state renamed = false
   action pick(name: string)
     nav = select(nav, name)
@@ -29,8 +28,6 @@ component BarlessTab
     nav = go(nav, url)
   action title
     titled = not titled
-  action bump
-    bumps = bumps + 1
   action rename
     renamed = not renamed
   view
@@ -54,13 +51,9 @@ component BarlessTab
                       text "Open two"
                     button press=title testId="title"
                       text "Title"
-                    button press=bump testId="bump"
-                      text "Bump"
                     button press=rename testId="rename"
                       text "Rename"
                     column height=1600
-                  // Outside the scroller, so its batch is projected (`onlyListRows`).
-                  text `Bumped ${bumps}` testId="bumps"
                 if e.name == "titled"
                   button press=openFromTitled testId="open-from-titled"
                     text "Detail in Barless"

@@ -893,11 +893,13 @@ final class NavigationTabsIOSTests: XCTestCase {
         var reads: [UInt32: Int] = [:]
         let read = try XCTUnwrap(session.presenter.buttonFace)
         session.presenter.buttonFace = { reads[$0, default: 0] += 1; return read($0) }
-        let syncs = navigation.syncCalls
-        session.presenter.press(try node(session, "bump").id)
-        until("the bump shows") { (try? node(session, "bumps"))?.drawnContent == "Bumped 1" }
-        until("and is projected") { navigation.syncCalls > syncs }
-        XCTAssertEqual(tabNodes.map { reads[$0.id] ?? 0 }, [0, 0], "no tab's face is read for a text no tab shows")
+        // Installing the reader clears the cache. Read both faces before counting repeat reads.
+        XCTAssertEqual(tabNodes.map { $0.face?.title }, ["Barless", "Titled"])
+        reads.removeAll()
+        let stack = try XCTUnwrap(tabs.tabControllers?.first as? UINavigationController)
+        session.presenter.press(try node(session, "title").id)
+        until("the route title reaches the navigation bar") { stack.topViewController?.navigationItem.title == "barless" }
+        XCTAssertEqual(tabNodes.map { reads[$0.id] ?? 0 }, [0, 0], "showing a route title reads neither tab’s face")
         session.presenter.press(try node(session, "rename").id)
         until("the item's title follows its tab's text") { tabs.tabControllers?[1].tabBarItem.title == "Renamed" }
         XCTAssertEqual(tabs.tabControllers?[0].tabBarItem.title, "Barless")
