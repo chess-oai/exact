@@ -92,40 +92,26 @@ test('documents-glue and storage-request serve ranged reads on doc:/ including >
     bigBytes.set(new TextEncoder().encode('HEAD'), 0);
     bigBytes.set(new TextEncoder().encode('TAIL!!'), READ_BYTES + 4);
     let bigModified = 1_700_000_000_000;
-    const bigHandle = {
-      kind: 'file', name: 'rom.gba',
-      async queryPermission() { return 'granted'; },
-      async getFile() { return new File([bigBytes], 'rom.gba', { lastModified: bigModified }); },
+    let wholeReads = 0;
+    const { mint } = globalThis.exact.documents;
+    const queryPermission = async () => 'granted';
+    const handle = (name, getFile) => ({ kind: 'file', name, getFile, queryPermission });
+    const folder = (name, child) => {
+      const get = kind => async n => {
+        if (n !== child?.name) throw new DOMException(n, 'NotFoundError');
+        if (child.kind !== kind) throw new DOMException(n, 'TypeMismatchError');
+        return child;
+      };
+      return { kind: 'directory', name, queryPermission, getFileHandle: get('file'), getDirectoryHandle: get('directory') };
     };
-    const subFile = {
-      kind: 'file', name: 'child.txt',
-      async queryPermission() { return 'granted'; },
-      async getFile() { return new File(['hello-world'], 'child.txt', { lastModified: 1_700_000_000_123 }); },
-    };
-    const subDir = {
-      kind: 'directory', name: 'sub',
-      async queryPermission() { return 'granted'; },
-      async getFileHandle(n) { if (n === 'child.txt') return subFile; throw new DOMException(n, 'NotFoundError'); },
-      async getDirectoryHandle(n) { throw new DOMException(n, 'NotFoundError'); },
-      async *entries() { yield ['child.txt', subFile]; },
-    };
-    const folderHandle = {
-      kind: 'directory', name: 'chosen',
-      async queryPermission() { return 'granted'; },
-      async getFileHandle(n) { if (n === 'sub') throw new DOMException(n, 'TypeMismatchError'); throw new DOMException(n, 'NotFoundError'); },
-      async getDirectoryHandle(n) { if (n === 'sub') return subDir; throw new DOMException(n, 'NotFoundError'); },
-      async *entries() { yield ['sub', subDir]; },
-    };
-    const eisdirFolderHandle = {
-      kind: 'directory', name: 'EISDIR-backups',
-      async queryPermission() { return 'granted'; },
-      async getFileHandle(n) { throw new DOMException(n, 'NotFoundError'); },
-      async getDirectoryHandle(n) { throw new DOMException(n, 'NotFoundError'); },
-      async *entries() {},
-    };
-    const docFile = globalThis.exact.documents.mint(bigHandle);
-    const docFolder = globalThis.exact.documents.mint(folderHandle);
-    const docEisdirFolder = globalThis.exact.documents.mint(eisdirFolderHandle);
+    const docFile = mint(handle('rom.gba', async () => {
+      const file = new File([bigBytes], 'rom.gba', { lastModified: bigModified });
+      file.arrayBuffer = () => { wholeReads++; return bigBytes.buffer; };
+      return file;
+    }));
+    const child = handle('child.txt', async () => new File(['hello-world'], 'child.txt'));
+    const docFolder = mint(folder('chosen', folder('sub', child)));
+    const docEisdirFolder = mint(folder('EISDIR-backups'));
     const docRoot = docFile.slice(0, docFile.lastIndexOf('/'));
     const grants = normalized('fs.read doc:/');
     const fs = globalThis.exact.documents.files(grants);
@@ -159,12 +145,7 @@ test('documents-glue and storage-request serve ranged reads on doc:/ including >
 
     // A picked File with negative lastModified (-1) round-trips `{ expect: await fs.stat(path) }`.
     let negModified = -1;
-    const negHandle = {
-      kind: 'file', name: 'old.bin',
-      async queryPermission() { return 'granted'; },
-      async getFile() { return new File(['OLD!'], 'old.bin', { lastModified: negModified }); },
-    };
-    const negDoc = globalThis.exact.documents.mint(negHandle);
+    const negDoc = mint(handle('old.bin', async () => new File(['OLD!'], 'old.bin', { lastModified: negModified })));
     const negStat = await fs.stat(negDoc);
     expect(negStat.modifiedMs).toBe(-1);
     expect(decode(await fs.readRange(negDoc, 0, 4, { expect: negStat }))).toBe('OLD!');
@@ -173,7 +154,11 @@ test('documents-glue and storage-request serve ranged reads on doc:/ including >
 
     // Rust storage-request.js on doc:/
     const requests = createStorageRequests('test.range', grants);
-    const run = async (args) => JSON.parse(new TextDecoder().decode(await requests.run(JSON.stringify({ version: 1, op: 'fs.readRange', args }))));
+    const run = async (args, op = 'fs.readRange') => JSON.parse(decode(await requests.run(JSON.stringify({ version: 1, op, args }))));
+    expect(await run({ path: docFile }, 'fs.readFile')).toEqual({ error: 'storage result exceeds its byte limit' });
+    expect(wholeReads).toBe(0);
+    expect((await fs.readFile(docFile)).byteLength).toBe(bigBytes.length);
+    expect(wholeReads).toBe(1);
     const tail = await run({ path: docFile, position: READ_BYTES + 4, length: 6 });
     expect(atob(tail.base64)).toBe('TAIL!!');
     expect((await run({ path: docFile, position: 0, length: 0, expect: stat })).error).toStartWith('document ECHANGED: ');

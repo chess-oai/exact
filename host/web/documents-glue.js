@@ -300,7 +300,7 @@ const STAT_DIR = { size: 0, isFile: false, isDirectory: true, modifiedMs: 0 };
  * refused (a native desktop answers `realpath`), and `copyFile` refused
  * except into an app file (`copyFile` below). A Rust source reaches it through storage-request.js, a
  * TypeScript one through `files`. */
-async function operate(op, path, bytes, scope, expect = null, range = null) {
+async function operate(op, path, bytes, scope, expect = null, range = null, readLimit = Infinity) {
   const spec = op === 'readRange' ? parseReadRange(range?.position, range?.length, expect != null ? { expect } : undefined) : null;
   if (op === 'copyFile') throw failure('fs.copyFile copies a document only into an app:/ path');
   if (op === 'rename') throw failure('fs.rename is not available on a document; read its bytes and write them');
@@ -322,7 +322,9 @@ async function operate(op, path, bytes, scope, expect = null, range = null) {
       case 'readFile': {
         const h = await entry(found);
         if (h.kind === 'directory') throw failure(`fs.readFile ${path}: it is a folder`, 'EISDIR');
-        return await (await h.getFile()).arrayBuffer();
+        const file = await h.getFile();
+        if (file.size > readLimit) throw failure(RESULT_LIMIT);
+        return await file.arrayBuffer();
       }
       case 'readRange': {
         const h = await entry(found);
@@ -411,14 +413,22 @@ async function documentFile(op, from) {
   } catch (e) { throw failed(op, from, e, true); }
 }
 
-function base64(bytes) { let text = ''; for (let i = 0; i < bytes.length; i += 16384) text += String.fromCharCode(...bytes.subarray(i, i + 16384)); return btoa(text); }
+/** A Rust read must fit the reply envelope before we encode it. */
+export function readReply(buffer) {
+  if (buffer.byteLength > READ_BYTES) throw failure(RESULT_LIMIT);
+  const bytes = new Uint8Array(buffer);
+  if (bytes.toBase64) return { base64: bytes.toBase64() };
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 16384) text += String.fromCharCode(...bytes.subarray(i, i + 16384));
+  return { base64: btoa(text) };
+}
 
 /** A storage request's operation (storage-request.js, a Rust source's). */
 async function run(op, args, bytes, scope) {
   const name = op.replace(/^fs\./, '');
   const range = name === 'readRange' ? { position: args.position, length: args.length } : null;
-  const value = await operate(name, args.path, bytes, scope, args.expect ?? null, range);
-  return value instanceof ArrayBuffer ? { base64: base64(new Uint8Array(value)) } : value;
+  const value = await operate(name, args.path, bytes, scope, args.expect ?? null, range, READ_BYTES);
+  return value instanceof ArrayBuffer ? readReply(value) : value;
 }
 
 /** `storage.fs` over documents for a TypeScript source under `scope`:
