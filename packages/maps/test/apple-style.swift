@@ -132,6 +132,9 @@ private struct AppleStyleTest {
         secondSameId.destroy()
         check(module.liveMapCount == 0, "destroying active replacement left live map behind")
         module.destroy {}
+        #if os(iOS)
+        try testCameraRoundTrip()
+        #endif
         try testMarkerImages()
         try testUnboundSelectionPersistsAcrossUpdates()
         if !failures.isEmpty {
@@ -168,6 +171,40 @@ private struct AppleStyleTest {
     private static func a11y(_ v: MKAnnotationView) -> String? { v.accessibilityLabel() }
     #else
     private static func a11y(_ v: MKAnnotationView) -> String? { v.accessibilityLabel }
+    #endif
+
+    #if os(iOS)
+    /// An app that keeps the camera in its state writes each `moveend` back to `zoomLevel`. Where the layout margins
+    /// leave the map less than its bounds (the safe area on iOS), that must not change the zoom. A map with no window gets no `moveend` on macOS, so this runs on iOS only.
+    private static func testCameraRoundTrip() throws {
+        var reported: [String: Any]?
+        let events = ExactPackageEvents(send: { kind, text in
+            guard kind == 8, let body = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  body["exact:event"] as? String == "moveend", let camera = (body["args"] as? [[String: Any]])?.first else { return }
+            reported = camera
+        }, size: { _ in })
+        let module = MapsModule(context: ExactPackageContext(agent: true, session: "camera", changed: { _ in }, log: { _ in }, now: { 0 }))
+        let view = try module.view("exact-map", id: "camera", props: base(), events: events)
+        let map = view.view as! MKMapView
+        map.frame = CGRect(x: 0, y: 0, width: 400, height: 800)
+        #if os(iOS) || os(tvOS)
+        map.layoutMargins = UIEdgeInsets(top: 60, left: 0, bottom: 300, right: 0)
+        map.layoutIfNeeded()
+        #endif
+        func spin() { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.3)) }
+        try view.setProps(base(["zoomLevel": "15"]))
+        spin()
+        check((reported?["zoom"] as? Double).map { near(CGFloat($0), 15, 0.01) } ?? false, "camera: zoomLevel 15 reported \(String(describing: reported?["zoom"]))")
+        for round in 1...5 {
+            guard let zoom = reported?["zoom"] as? Double else { failures.append("camera: no moveend"); break }
+            try view.setProps(base(["zoomLevel": "\(zoom)"]))
+            spin()
+            check((reported?["zoom"] as? Double).map { near(CGFloat($0), 15, 0.01) } ?? false,
+                  "camera: writing the reported zoom back, round \(round), moved it to \(String(describing: reported?["zoom"]))")
+        }
+        view.destroy()
+        module.destroy {}
+    }
     #endif
 
     private static func testMarkerImages() throws {

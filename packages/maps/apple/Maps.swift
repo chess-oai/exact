@@ -911,6 +911,39 @@ final class PartedMap: MKMapView {
     }
 }
 
+/// The camera's arithmetic, in plain numbers (screen points and map points).
+///
+/// MapKit fits a rect into what the map's layout margins leave, and centres it there; `centerCoordinate` is that same
+/// centre. A rect the size of the whole map, fitted into the smaller area, comes out further away each time, so the
+/// rect asked for here is the size of the area the margins leave: fitted, it is exactly the zoom.
+enum MapCameraFit {
+    struct Margins { var top = 0.0, left = 0.0, bottom = 0.0, right = 0.0 }
+    struct Rect { var x: Double, y: Double, width: Double, height: Double }
+
+    /// Map points per screen point at zoom `z`.
+    static func scale(_ z: Double) -> Double { pow(2, 20 - z) }
+    static func zoom(scale: Double) -> Double { 20 - log2(scale) }
+
+    /// The area the margins leave in a map of this size; the whole map when they leave nothing.
+    static func area(width: Double, height: Double, margins m: Margins) -> Rect {
+        let w = width - m.left - m.right, h = height - m.top - m.bottom
+        guard w > 0, h > 0 else { return Rect(x: 0, y: 0, width: width, height: height) }
+        return Rect(x: m.left, y: m.top, width: w, height: h)
+    }
+
+    /// The rect that shows map point (`x`, `y`) in the middle of `area` at zoom `z`.
+    static func target(x: Double, y: Double, zoom z: Double, area: Rect) -> Rect {
+        let w = area.width * scale(z), h = area.height * scale(z)
+        return Rect(x: x - w / 2, y: y - h / 2, width: w, height: h)
+    }
+
+    /// Whether a value is the one last reported, within half a step of the rounding and the float error about it.
+    static func same(_ a: Double?, _ b: Double?, step: Double) -> Bool {
+        guard let a, let b else { return false }
+        return abs(a - b) <= step * 0.51
+    }
+}
+
 final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
     private let map = PartedMap(frame: .zero)
     private let id: String
@@ -925,6 +958,9 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
     /// The camera props asked for and not yet laid out: a map with no size
     /// yet cannot place a zoom.
     private var pending: (CLLocationCoordinate2D?, Double?)?
+    /// The camera the last `moveend` reported, until the map is moved from here. An app that keeps the camera in its
+    /// state writes this back, and it is where the map already is.
+    private var reported: (latitude: Double, longitude: Double, zoom: Double)?
     private var appliedStyle = MapStyle.none
     private var savedConfiguration: MKMapConfiguration?
     private var applying = false
@@ -999,6 +1035,11 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
         }
         var zoom: Double?
         if changed("zoomLevel") { zoom = Double(next["zoomLevel"] ?? "") ?? (first ? 12 : nil) }
+        // A camera that only echoes the last moveend does not move the map.
+        if let last = reported {
+            if let c = centre, MapCameraFit.same(c.latitude, last.latitude, step: 1e-6), MapCameraFit.same(c.longitude, last.longitude, step: 1e-6) { centre = nil }
+            if MapCameraFit.same(zoom, last.zoom, step: 1e-3) { zoom = nil }
+        }
         if centre != nil || zoom != nil { move(centre, zoom, animated: !first) }
         let markersChanged = changed("markers")
         if markersChanged {
@@ -1260,13 +1301,34 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
 
     // MARK: the camera (D1)
 
-    /// Map points per screen point at zoom `z`.
-    private static func scale(_ z: Double) -> Double { pow(2, 20 - z) }
+    /// What the layout margins (the safe area included) leave of the map, in its own points.
+    private var fitArea: MapCameraFit.Rect {
+        #if os(iOS) || os(tvOS)
+        let m = map.layoutMargins
+        let margins = MapCameraFit.Margins(top: Double(m.top), left: Double(m.left), bottom: Double(m.bottom), right: Double(m.right))
+        #else
+        let margins = MapCameraFit.Margins()
+        #endif
+        return MapCameraFit.area(width: Double(map.bounds.width), height: Double(map.bounds.height), margins: margins)
+    }
 
+    /// The scale on screen, measured between two points beside the centre, so that it does not depend on which area
+    /// `visibleMapRect` covers.
     private var zoom: Double {
         let width = Double(map.bounds.width)
         guard width > 0, map.visibleMapRect.size.width > 0 else { return 12 }
-        return 20 - log2(map.visibleMapRect.size.width / width)
+        let area = fitArea, span = area.width / 4
+        let y = area.y + area.height / 2, x = area.x + area.width / 2
+        let a = map.convert(CGPoint(x: x - span / 2, y: y), toCoordinateFrom: map)
+        let b = map.convert(CGPoint(x: x + span / 2, y: y), toCoordinateFrom: map)
+        if CLLocationCoordinate2DIsValid(a), CLLocationCoordinate2DIsValid(b) {
+            let p = MKMapPoint(a), q = MKMapPoint(b), world = MKMapSize.world.width
+            var dx = abs(q.x - p.x)
+            if dx > world / 2 { dx = world - dx }
+            let points = hypot(dx, q.y - p.y)
+            if points > 0, points.isFinite { return MapCameraFit.zoom(scale: points / span) }
+        }
+        return MapCameraFit.zoom(scale: map.visibleMapRect.size.width / width)
     }
 
     /// Move to `centre` (or the current one) at `zoom` (or the current one).
@@ -1276,16 +1338,18 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
             pending = (centre ?? pending?.0, zoom ?? pending?.1)
             return
         }
+        reported = nil
         let at = MKMapPoint(centre ?? map.centerCoordinate)
-        let k = Self.scale(zoom ?? self.zoom)
-        let w = Double(size.width) * k, h = Double(size.height) * k
-        map.setVisibleMapRect(MKMapRect(x: at.x - w / 2, y: at.y - h / 2, width: w, height: h), animated: animated)
+        let r = MapCameraFit.target(x: at.x, y: at.y, zoom: zoom ?? self.zoom, area: fitArea)
+        map.setVisibleMapRect(MKMapRect(x: r.x, y: r.y, width: r.width, height: r.height), animated: animated)
     }
 
     private func camera() -> [String: Any] {
         let c = map.centerCoordinate
         let round = { (n: Double, places: Double) in (n * pow(10, places)).rounded() / pow(10, places) }
-        return ["latitude": round(c.latitude, 6), "longitude": round(c.longitude, 6), "zoom": round(zoom, 3),
+        let latitude = round(c.latitude, 6), longitude = round(c.longitude, 6), z = round(zoom, 3)
+        reported = (latitude, longitude, z)
+        return ["latitude": latitude, "longitude": longitude, "zoom": z,
                 "apple": ["heading": round(map.camera.heading, 2), "pitch": round(Double(map.camera.pitch), 2)]]
     }
 
