@@ -238,22 +238,21 @@ component Pane
     foldPadding: string
     spring: string
   slot
-  // Below the chrome, the second pane down a fold takes the lower segment
-  derive lower = flowed and down and not leading
   derive folded = anchored or flowed
-  derive paneTop = anchored ? (down and not leading ? "env(viewport-segment-top 0 1)" : "0px") : lower ? lowerTop : "auto"
-  derive paneLeft = (anchored and not across) or lower ? "0px" : "auto"
-  derive paneRight = (anchored and not across) or lower ? "0px" : "auto"
-  derive paneBottom = (anchored and not (down and leading)) or lower ? "0px" : "auto"
+  derive lower = folded and down and not leading
+  derive paneTop = lower ? (anchored ? "env(viewport-segment-top 0 1)" : lowerTop) : anchored ? "0px" : "auto"
+  derive paneSide = (anchored and not across) or lower ? "0px" : "auto"
+  derive paneBottom = lower ? "0px" : "auto"
   derive paneWidth = anchored ? (across ? "min(env(viewport-segment-width 0 0), env(viewport-segment-width 1 0))" : "auto") : flowed and across ? segment : "100%"
-  derive paneHeight = anchored ? (down and leading ? "env(viewport-segment-height 0 0)" : "auto") : lower ? "auto" : "100%"
+  // Only the lower pane stretches between two edges. Side by side, each scroller fills the height of the route
+  derive paneHeight = lower ? "auto" : anchored and down ? "env(viewport-segment-height 0 0)" : "100%"
   derive paneBasis = flowed and across ? "auto" : "0%"
   // Pad content 16 points in, plus the safe-area inset at an outer edge the route leaves to the panes. Where the route
   // clears no edge (anchored) or no side (on a book fold), read the inset from `--exact-safe-area-inset-*`, which keeps
   // UIKit's inset where an agent's explicit size zeros `env(safe-area-inset-*)`. Pad an edge that meets the fold by
   // `foldPadding` instead, and side by side both side edges by at least it, as the reading direction picks which one
   // meets the fold.
-  derive paddingTop = anchored and (across or leading) ? "calc(16px + max(var(--exact-safe-area-inset-top), var(--exact-safe-area-corners-inset-top, var(--exact-safe-area-inset-top))))" : folded and down and not leading ? foldPadding : "16px"
+  derive paddingTop = anchored and (across or leading) ? "calc(16px + max(var(--exact-safe-area-inset-top), var(--exact-safe-area-corners-inset-top, var(--exact-safe-area-inset-top))))" : lower ? foldPadding : "16px"
   derive paddingBottom = anchored and (across or not leading) ? "calc(16px + max(var(--exact-safe-area-inset-bottom), var(--exact-safe-area-corners-inset-bottom, var(--exact-safe-area-inset-bottom))))" : flowed and (across or not leading) ? "calc(16px + max(env(safe-area-inset-bottom), var(--exact-safe-area-corners-inset-bottom, var(--exact-safe-area-inset-bottom))))" : folded and down and leading ? foldPadding : "16px"
   derive paddingLeftBase = folded ? (sidesOff or anchored ? "calc(16px + max(var(--exact-safe-area-inset-left), var(--exact-safe-area-corners-inset-left, var(--exact-safe-area-inset-left))))" : "calc(16px + max(env(safe-area-inset-left), var(--exact-safe-area-corners-inset-left, var(--exact-safe-area-inset-left))))") : native ? "calc(16px + var(--exact-safe-area-inset-left))" : "16px"
   derive paddingLeft = folded and across ? `max(${paddingLeftBase}, ${foldPadding})` : paddingLeftBase
@@ -271,7 +270,7 @@ component Pane
   action clear
     draft = ""
   view
-    scroll id=`${prefix}-pane` testId=`${prefix}-pane` overflow-x="hidden" -exact-safe-area-ignore=(anchored ? "container" : sidesOff ? "container left right" : none) flex-grow=(paneBasis == "auto" ? 0 : 1) flex-shrink=1 flex-basis=paneBasis min-width=0 min-height=0 position=(anchored or lower ? "absolute" : "relative") top=paneTop left=paneLeft right=paneRight align-self=(anchored and across ? (leading ? "flex-start" : "flex-end") : "auto") bottom=paneBottom width=paneWidth height=paneHeight -exact-layout-transition=spring background-color="Canvas"
+    scroll id=`${prefix}-pane` testId=`${prefix}-pane` overflow-x="hidden" -exact-safe-area-ignore=(anchored ? "container" : sidesOff ? "container left right" : none) flex-grow=(paneBasis == "auto" ? 0 : 1) flex-shrink=1 flex-basis=paneBasis min-width=0 min-height=0 position=(anchored or lower ? "absolute" : "relative") top=paneTop left=paneSide right=paneSide align-self=(anchored and across ? (leading ? "flex-start" : "flex-end") : "auto") bottom=paneBottom width=paneWidth height=paneHeight -exact-layout-transition=spring background-color="Canvas"
       column padding-top=paddingTop padding-bottom=paddingBottom padding-left=paddingLeft padding-right=paddingRight gap=12
         children
         text name role="heading" aria-level=2 testId=`${prefix}-heading`
