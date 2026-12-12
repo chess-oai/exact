@@ -538,6 +538,13 @@ fn string_scanning_handles_every_escape_and_utf8_byte_at_every_word_offset() {
             }
         }
     }
+    for raw in [b"\"ab\xffz\"", b"\"\\n\xffz\""] {
+        let error = json::parse(raw).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid unicode code point at line 1 column 4"
+        );
+    }
     // Unescaped raw control bytes inside a JSON string must fail at every SWAR offset.
     for ctrl in 0u8..=0x1f {
         for offset in 0..=16 {
