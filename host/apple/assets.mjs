@@ -5,7 +5,7 @@ import { spawnSync, WATCH_MINIMUM_OS } from './toolchain.mjs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, dirname, relative, resolve, isAbsolute } from 'node:path';
-import { chmodSync, closeSync, lstatSync, openSync, readlinkSync, readSync, copyFileSync, realpathSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, lstatSync, openSync, readlinkSync, readSync, copyFileSync, realpathSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 // The build's stamp, which build.mjs merges into Info.plist beside the icon keys.
 export { buildInfo, sourceDateEpoch } from './buildinfo.mjs';
 import { distributionRevision, sourceDateEpoch } from './buildinfo.mjs';
@@ -977,6 +977,26 @@ export function launchImageFiles(keys, dir) {
   return name ? readdirSync(dir).filter(file => file.startsWith(`${name}@`)) : [];
 }
 
+function fileDigest(path, block) {
+  const hash = createHash('sha256'), fd = openSync(path, 'r');
+  try { let n; while ((n = readSync(fd, block, 0, block.length, null))) hash.update(block.subarray(0, n)); }
+  finally { closeSync(fd); }
+  return hash.digest('hex');
+}
+
+/** Verify the private copy, so a Cargo rewrite cannot change the bytes we publish. */
+export function captureAppleProduct(build, source, destination) {
+  const product = build.products.find(p => p.path === source);
+  const dir = mkdtempSync(resolve(dirname(destination), '.product-')), copy = resolve(dir, 'copy');
+  try {
+    copyFileSync(source, copy, constants.COPYFILE_FICLONE);
+    if (!product || product.bytes !== lstatSync(copy).size || product.sha256 !== fileDigest(copy, Buffer.alloc(1024 * 1024))) {
+      throw new Error(`Cargo product changed before Apple capture: ${source}`);
+    }
+    renameSync(copy, destination);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 /** Validate links before copying. Relative links stay inside their declared
  * tree, so a copied helper cannot accidentally depend on the producer machine.
  * An iOS tree holds neither links, which `bundle:` follows none of, nor
@@ -1004,10 +1024,7 @@ export function nativeResourceInventory(app, contents = null, platform = 'macos'
           throw new Error(`native resource link escapes its tree: ${path}`);
       } else if (stat.isDirectory()) item.directory = true;
       else if (stat.isFile()) {
-        const hash = createHash('sha256'), fd = openSync(path, 'r');
-        try { let n; while ((n = readSync(fd, block, 0, block.length, null))) hash.update(block.subarray(0, n)); }
-        finally { closeSync(fd); }
-        item.sha256 = hash.digest('hex');
+        item.sha256 = fileDigest(path, block);
         // Everything under Contents/Helpers is signed as code; a file that is not, outside a nested bundle (a helper app's
         // own Info.plist), fails only at the final codesign, "code object is not signed at all" (LLP 1156.004 D2).
         const placed = `${to}/${name}`.split('/');
