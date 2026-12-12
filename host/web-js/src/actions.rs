@@ -8,7 +8,7 @@ impl Em<'_> {
     pub(super) fn declare_actions(&mut self, body: &mut String) -> Result<(), String> {
         let plan = self.plan;
         let mut templates = Templates::default();
-        let mut actions = String::new();
+        let mut actions = Vec::with_capacity(plan.actions.len());
         for (i, r) in plan.actions.iter().enumerate() {
             // An action that touches row slots takes the row in force first.
             let rows = code::touches_rows(plan, plan.code(r.body));
@@ -18,14 +18,24 @@ impl Em<'_> {
                 capture: true,
                 ..Scope::default()
             };
+            // A release build's `namedActions` labels a trap of the action's own body (`action_names`).
+            let labelled = if self.site_attrs {
+                code::evaluation(&scope, format!("action {:?}", plan.str(r.name)), false)
+            } else {
+                scope.clone()
+            };
+            let metered = self.uses.metered;
             let mut f = code::function(
                 plan,
                 plan.code(r.body),
-                &code::evaluation(&scope, format!("action {:?}", plan.str(r.name)), false),
+                &labelled,
                 r.params.len as usize,
                 &mut self.uses,
             )
             .map_err(|e| format!("action {}: {e}", plan.str(r.name)))?;
+            if !self.site_attrs && self.uses.metered != metered {
+                self.labelled_actions.insert(i);
+            }
             if rows {
                 self.row_actions.insert(i);
                 f = f.replacen('(', "($r,", 1).replace("($r,)", "($r)");
@@ -62,38 +72,106 @@ impl Em<'_> {
                 format!("act({f},[{}]{tail})", types.join(","))
             };
             let expr = templates.expression(expr);
-            write!(actions, "const a_{i}={expr};").unwrap();
+            actions.push(format!("const a_{i}={expr};"));
         }
-        let (factories, actions) = templates.render(actions, false, "$action");
+        // One entry an action: the writer escapes U+0001 in a string, so it parts only these (as regions.rs).
+        const SEP: &str = "\u{0001}";
+        let (factories, actions) = templates.render(actions.join(SEP), false, "$action");
         body.push_str(&factories);
-        body.push_str(&actions);
+        if self.site_attrs {
+            body.push_str(&actions.replace(SEP, ""));
+        } else {
+            // A release build keeps only the actions something names (`drop_unused_actions`).
+            self.action_units = if plan.actions.is_empty() {
+                Vec::new()
+            } else {
+                actions.split(SEP).map(str::to_owned).collect()
+            };
+            debug_assert_eq!(self.action_units.len(), plan.actions.len());
+            body.push_str(UNITS);
+        }
         Ok(())
     }
 
+    /// A release build's `body` without the actions nothing in it names, nor any they alone name: a component use
+    /// declares every action of its component, and most uses wire few (8,057 ButtonCore uses, each with a
+    /// `startRipple` and a `release` most never call: 5,946 of the app's 24,027). The table keeps each dropped row
+    /// as `!`, so the rest keep their rows. Only a kept action that can trap asks for `$E` and commit-trap reports.
+    pub(super) fn drop_unused_actions(&mut self, body: &mut String) {
+        let Some(at) = body.find(UNITS) else {
+            return;
+        };
+        let mut live = vec![false; self.action_units.len()];
+        let mut todo: Vec<usize> = named(body, live.len());
+        while let Some(i) = todo.pop() {
+            if !std::mem::replace(&mut live[i], true) {
+                let unit = &self.action_units[i];
+                todo.extend(named(&unit[unit.find('=').unwrap()..], live.len()));
+            }
+        }
+        let kept: String = (self.action_units.iter().zip(&live))
+            .filter(|(_, live)| **live)
+            .map(|(unit, _)| unit.as_str())
+            .collect();
+        body.replace_range(at..at + UNITS.len(), &kept);
+        self.labelled_actions.retain(|i| live[*i]);
+        if !self.labelled_actions.is_empty() {
+            self.uses.commit_trap = true;
+            self.uses.budget("$E");
+        }
+        self.live_actions = Some(live);
+    }
+
     pub(super) fn action_names(&mut self) -> String {
-        if self.plan.actions.is_empty() {
+        let live = self.live_actions.as_deref();
+        if self.plan.actions.is_empty() || live.is_some_and(|live| !live.contains(&true)) {
             return String::new();
         }
         if !self.uses.commit_trap {
             self.uses.rt("act");
             return String::new();
         }
-        let names = self
-            .plan
-            .actions
-            .iter()
-            .map(|r| {
-                let name = self.plan.str(r.name).split('#').next().unwrap();
-                debug_assert!(!name.contains(' '));
-                name
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        // A release build's table marks the actions whose body can trap (`*`), which `namedActions` labels, a
+        // component's (`#`) by its row (`press#417`, `plan.actions[417]`) in place of its owner's SHA-256: one
+        // label string a use cost the app 108 KB of brotli.
+        let names = self.table();
         let factory = self.uses.rt("namedActions");
+        let label = if self.labelled_actions.is_empty() {
+            ""
+        } else {
+            ",$E"
+        };
         format!(
-            "const act={factory}({});",
+            "const act={factory}({}{label});",
             serde_json::to_string(&names).unwrap()
         )
+    }
+
+    /// `namedActions`' table: each action's name, or `!` for one `drop_unused_actions` dropped.
+    fn table(&self) -> String {
+        let release = !self.site_attrs;
+        (self.plan.actions.iter().enumerate())
+            .map(|(i, r)| {
+                if self.live_actions.as_ref().is_some_and(|live| !live[i]) {
+                    return "!".into();
+                }
+                let full = self.plan.str(r.name);
+                let (name, owner) = full.split_once('#').unwrap_or((full, ""));
+                debug_assert!(!name.contains([' ', '#', '*', '!', '^']));
+                let owned = if release && !owner.is_empty() {
+                    "#"
+                } else {
+                    ""
+                };
+                let labelled = if self.labelled_actions.contains(&i) {
+                    "*"
+                } else {
+                    ""
+                };
+                format!("{name}{owned}{labelled}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -299,4 +377,23 @@ impl Em<'_> {
         }
         Ok(edges)
     }
+}
+/// Where a release build's action declarations go once `drop_unused_actions` knows which are named.
+const UNITS: &str = "\0actions\0";
+
+/// The actions `js` names: each `a_<i>` not inside a longer name.
+fn named(js: &str, count: usize) -> Vec<usize> {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let b = js.as_bytes();
+    (js.match_indices("a_"))
+        .filter(|&(i, _)| i == 0 || !ident(b[i - 1]))
+        .filter_map(|(i, _)| {
+            let digits = b[i + 2..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let end = i + 2 + digits;
+            (digits > 0 && b.get(end).is_none_or(|&c| !ident(c)))
+                .then(|| js[i + 2..end].parse::<usize>().ok())
+                .flatten()
+                .filter(|&n| n < count)
+        })
+        .collect()
 }

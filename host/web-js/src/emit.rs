@@ -151,6 +151,12 @@ struct Em<'a> {
     paint: bool,
     warnings: Vec<String>,
     row_actions: std::collections::BTreeSet<usize>,
+    /// A release build's actions whose body can trap, labelled by `namedActions` (actions.rs).
+    labelled_actions: std::collections::BTreeSet<usize>,
+    /// A release build's action declarations, by row, until `drop_unused_actions` drops the unnamed.
+    action_units: Vec<String>,
+    /// A release build's actions by row, whether `drop_unused_actions` kept it.
+    live_actions: Option<Vec<bool>>,
     action_owned_derives: std::collections::BTreeSet<usize>,
     markdown: bool,
     dialogs: bool,
@@ -278,6 +284,9 @@ pub fn emit_with_answers(
         paint,
         warnings,
         row_actions: Default::default(),
+        labelled_actions: Default::default(),
+        action_units: Vec::new(),
+        live_actions: None,
         action_owned_derives: regions::action_owned_derives(plan),
         markdown: false,
         dialogs: false,
@@ -579,6 +588,9 @@ pub fn emit_with_answers(
     if !root_canvas.is_empty() {
         let _ = write!(after, "{}();", em.uses.rt("syncThemeColor"));
     }
+    if motion::has_clip_keyframes(plan) {
+        let _ = write!(after, "{}();", em.uses.rt("clipPrecedence"));
+    }
     let defer_boot = resources::baked_has_else(plan, em.baked);
     if defer_boot {
         let _ = write!(
@@ -588,9 +600,7 @@ pub fn emit_with_answers(
     } else {
         let _ = write!(body, "{mount}($R=>{{{view}}});{after}return $state");
     }
-    if motion::has_clip_keyframes(plan) {
-        let _ = write!(body, "{}();", em.uses.rt("clipPrecedence"));
-    }
+    em.drop_unused_actions(&mut body);
     let root = em.parts[sites.root as usize].as_ref();
     let viewport = root.and_then(viewport::meta);
     viewport::bound(plan, sites.root)?;

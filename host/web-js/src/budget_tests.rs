@@ -100,7 +100,10 @@ fn each_reset_point_is_its_own_evaluation() {
 #[test]
 fn act_names_its_string_parameters() {
     let (_, js) = js("component App\n  state t = \"\"\n  action put(v: string, n: number)\n    t = v\n  resource ids = ids() as shape string[]\n  view\n    column\n      button press=put(\"a\", range(1).length) testId=\"go\"\n        text \"go\"\n      for i in ids key=i\n        Row(label=i)\ncomponent Row\n  props\n    label: string\n  state got = \"\"\n  action take(w: string)\n    if label != \"\"\n      got = w\n  view\n    input value=got input=take testId=\"in\"\n");
-    assert!(js.contains("const act=namedActions(\"put take\");"), "{js}");
+    assert!(
+        js.contains("const act=namedActions(\"put take#\");"),
+        "{js}"
+    );
     assert!(
         decl(&js, "a_0").ends_with(",[\"s\",\"n\"],0,[\"v\",0]);"),
         "{js}"
@@ -139,7 +142,7 @@ fn commit_traps_cover_timer_arguments_and_prepared_regions() {
         "component App\n  view\n    Clock(value=range(100000).length)\ncomponent Clock\n  props\n    value: number\n  state seen = 0\n  action tick\n    seen = value\n  task beat mount\n    every(100, tick)\n  view\n    text `${seen}`\n",
     );
     assert!(
-        timer_arg.js.contains("const act=namedActions(\"tick\");"),
+        timer_arg.js.contains("const act=namedActions(\"tick#\");"),
         "{}",
         timer_arg.js
     );
@@ -287,14 +290,15 @@ fn a_binding_that_can_trap_unsets_its_row() {
 #[test]
 fn labels_are_only_built_on_the_trap_path() {
     let (_, js) = js("component App\n  state n = 1\n  derive visible = range(n)\n  action grow(v: number)\n    n = range(n).length\n  view\n    column\n      button press=grow(range(n).length)\n        text \"grow\"\n");
-    for (name, label) in [("d_0", "derive \"visible\""), ("a_0", "action \"grow\"")] {
-        let body = decl(&js, name);
-        let quoted = serde_json::to_string(label).unwrap();
-        assert!(
-            body.contains(&format!("catch($e){{$E($e,{quoted},0)")),
-            "{body}"
-        );
-    }
+    let body = decl(&js, "d_0");
+    let quoted = serde_json::to_string("derive \"visible\"").unwrap();
+    assert!(
+        body.contains(&format!("catch($e){{$E($e,{quoted},0)")),
+        "{body}"
+    );
+    // A release action's label is `namedActions`', built when it traps: its body has no catch.
+    assert!(!decl(&js, "a_0").contains("catch("), "{js}");
+    assert!(js.contains("namedActions(\"grow*\",$E)"), "{js}");
 }
 
 #[test]
@@ -469,7 +473,7 @@ fn a_uses_handlers_take_only_the_props_their_actions_read() {
         assert!(js.contains(" press argument 1\""), "{js}");
         assert_eq!(js.matches(" hover argument ").count(), 0, "{js}");
     }
-    // `act(body…)`: the root's `bump`, then `press` and `hover` once each.
+    // `act(body…)`: `press` and `hover` once each; the root's `bump`, which `press` inlines, is named by nothing.
     let bodies = |js: &str| {
         (js.match_indices("act("))
             .filter(|(i, _)| {
@@ -479,7 +483,7 @@ fn a_uses_handlers_take_only_the_props_their_actions_read() {
     };
     assert_eq!(
         (bodies(&one), bodies(&four)),
-        (3, 3),
+        (2, 2),
         "one action body per component action"
     );
 }

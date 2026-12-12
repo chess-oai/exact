@@ -1240,11 +1240,23 @@ export function act(fn, types, skip = 0, names, name) {
   };
   return a;
 }
-/** The emitter registers actions in table order. */
-export function namedActions(table) {
+/** The emitter registers actions in table order, skipping the `!` of one it dropped; one declared outside the entry
+ * (a lazy module's) names its `row`, which the order then skips, and is marked `^` so the order skips it before then. A release build's bodies carry no trap label: one
+ * marked `*` is labelled here by `label` (budget.js `$E`), a component's (`#`) by its row in place of its owner
+ * (actions.rs). */
+export function namedActions(table, label) {
   const names = table.split(' ');
   let i = 0;
-  return (fn, types, skip, labels) => act(fn, types, skip, labels, names[i++]);
+  return (fn, types, skip, labels, row) => {
+    if (row === undefined) while (i < names.length && (names[i] === '!' || names[i][0] === '^')) i++;
+    const k = row ?? i++;
+    if (!(k < names.length) || names[k] === '!') throw new Error(`namedActions: row ${k} is ${k < names.length ? 'taken' : 'past the table'}`);
+    const [, name, owned, trapping] = /^\^?([^#*]*)(#?)(\*?)$/.exec(names[k]);
+    names[k] = '!';
+    const said = `action ${JSON.stringify(owned ? name + '#' + k : name)}`;
+    const body = trapping ? (...a) => { try { fn(...a); } catch (x) { label(x, said, 0); } } : fn;
+    return act(body, types, skip, labels, name);
+  };
 }
 const STORE_WRITES = true;
 const LISTS = true, SCROLL_COMMANDS = true, FULLSCREEN_COMMAND = true;

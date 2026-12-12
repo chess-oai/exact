@@ -10,6 +10,8 @@
 //! and `exact-web` already depends on `contract`.
 
 #[cfg(test)]
+mod actions_tests;
+#[cfg(test)]
 mod aria_tests;
 mod base_scale;
 #[cfg(test)]

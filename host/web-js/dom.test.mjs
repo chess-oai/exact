@@ -170,6 +170,19 @@ async function withRenderRuntime(run) {
   }
 }
 
+// A release build's table keeps a dropped action's row (`!`), and a lazy module's action (`^`, declared after the
+// entry's) names its own row: either way the next action in order takes its own name, and a trap names the row of the
+// one that ran (actions.rs).
+test('named actions keep their rows past dropped and out-of-order ones', async () => withRenderRuntime(async (doc, { namedActions, commit }) => {
+  const said = [], trap = new Error('trap');
+  const act = namedActions('! press#* ^lazy#* hover*', (x, label) => { said.push(label); throw x; });
+  const press = act(() => { throw trap; });
+  const hover = act(() => { throw trap; });
+  const lazy = act(() => { throw trap; }, undefined, 0, undefined, 2);
+  for (const a of [hover, lazy, press]) commit(() => a(), 'action');
+  expect(said).toEqual(['action "hover"', 'action "lazy#2"', 'action "press#1"']);
+}));
+
 // A static `style` (a presence's custom properties, a symbol's inline rows) is an attribute the compiler emits.
 test('a static style attribute renders', async () => withRenderRuntime((doc, { h }) => {
   h(doc.root, 'span', 0, { style: '--exact-press:1' }, 0);
