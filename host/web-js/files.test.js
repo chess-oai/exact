@@ -226,6 +226,51 @@ test.each(['js', 'wasm'])('%s retries document glue after a refused load or inst
   }
 });
 
+// A picker or document glue that failed to load (offline, or a chunk a deploy removed) sent nothing: a file input's
+// change, a saveFile, a document picker and requestPermission left their element waiting for a cancel that never came.
+test('a glue that fails to load cancels what its caller waits for and journals why', async () => {
+  const js = readFileSync(new URL('./files.js', import.meta.url), 'utf8');
+  const refused = new TypeError('Failed to fetch dynamically imported module');
+  const heard = [], lines = [], escaped = [], Hosts = {}, OnHooks = {};
+  const el = { isConnected: true, listeners: {}, addEventListener(type, f) { (this.listeners[type] ??= []).push(f); },
+    dispatchEvent(ev) { heard.push(ev.type === 'change' ? 'change ' + ev.detail : ev.type); } };
+  const bindings = {
+    Hosts, OnHooks, loadOnce, appGrantSet: () => GRANTS, coversPath, data: { appId: 'failed' }, x: () => ({}),
+    clock: { agent: false }, say: line => lines.push(line), inflight: { n: 0 }, viewId: () => 1, Views: new Map(),
+    liveById: () => el, reportPlace: () => '', ruledStartIn: (_, v) => v, Event: class { constructor(type) { this.type = type; } },
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    showSaveFilePicker: () => new Promise(() => {}), loadPicker: () => Promise.reject(refused),
+    // What escapes the command: without the fix, the load's rejection, and no cancel.
+    counted: p => Promise.resolve(p).catch(e => { escaped.push(e?.name ?? String(e)); }),
+  };
+  const source = glueDeclarations(js, ['loads', 'glue', 'docs', 'byId', ...(/\bconst failed =/.test(js) ? ['failed'] : [])])
+    .replace("import(new URL('./picker-glue.js', import.meta.url).href)", 'loadPicker()')
+    .replace("import(new URL('./documents-glue.js', import.meta.url).href)", 'loadPicker()');
+  const pick = (node, name) => glueNode(js, n => n.type === 'AssignmentExpression' && n.left.object?.name === node && n.left.property?.name === name && n);
+  const pickers = glueNode(js, n => n.type === 'ForOfStatement' && n.right.callee?.property?.name === 'entries' && n.right.arguments?.[0]?.name === 'PICKERS' && n);
+  const PICKERS = glueDeclarations(js, ['PICKERS']);
+  const body = [pick('OnHooks', 'file'), pick('Hosts', 'saveFile'), PICKERS, pickers, pick('Hosts', 'requestPermission')].join(';\n');
+  new Function(...Object.keys(bindings), source + ';\n' + body)(...Object.values(bindings));
+  const settle = () => new Promise(r => setTimeout(r, 0));
+  OnHooks.file(el, 'change', () => {});
+  el.listeners.change[0]({ isTrusted: true });
+  await settle();
+  Hosts.saveFile('save', 'app:/data/a b/n.txt', 'n.txt');
+  await settle();
+  const had = globalThis.showOpenFilePicker;
+  globalThis.showOpenFilePicker = () => {};
+  Hosts.showOpenFilePicker('open');
+  await settle();
+  globalThis.showOpenFilePicker = had;
+  Hosts.requestPermission('keep', 'doc:/1/n.txt', 'read');
+  await settle();
+  expect(escaped).toEqual([]);
+  expect(heard).toEqual(['cancel', 'cancel', 'cancel', 'change denied']);
+  expect(lines.map(l => l.replace(/^t=\d+ /, ''))).toEqual([
+    'picker: refused: TypeError', 'saveFile: refused: TypeError', 'showOpenFilePicker: refused: TypeError', 'requestPermission: refused: TypeError',
+  ]);
+});
+
 test('a memoized load shares its promise and forgets a synchronous or asynchronous refusal', async () => {
   for (const failure of ['throw', 'reject']) {
     const cache = {}, refused = new TypeError('network failed'), adapter = {};
