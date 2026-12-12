@@ -259,7 +259,10 @@ package final class Presenter {
     package var keyboardPolicy: String { interactiveWidget ?? "resizes-content" }
     /// The keyboard guide's top in window coordinates for this session's current layout.
     package var keyboardTop: CGFloat?
-    /// Latest shown keyboard end frame in screen coordinates, used as a fallback until `keyboardLayoutGuide` populates (#2308).
+    /// UIKit's keyboard end frame in screen coordinates. It supplies the position before the guide
+    /// populates (#2308). When the guide is stale, `KeyboardSampleIOS.sample` uses this frame
+    /// to check whether the keys span the window.
+    /// A will-hide notification clears it. A later frame can still lie beside the window.
     package var keyboardEndFrame: CGRect?
     /// A reveal of the focused editor an interactive keyboard drag held (`payOwedReveal`).
     var revealOwed = false

@@ -200,13 +200,23 @@ package final class KeyboardSampleIOS {
         return holds.count != count
     }
 
-    /// The keyboard now, `nil` while none shows, while `install(in:)` is still inserting probes,
-    /// or while the sampler is out of its window.
+    /// The keyboard in window coordinates, or nil while hidden or either probe is detached.
+    /// During a back swipe UIKit can leave the docked guide beside the window even after the next editor
+    /// brings the keys back. Use the window's width only when the reported keyboard spans it (LLP 1123 D7).
+    /// A departing keyboard's end frame lies below the screen or beside the window.
     package var sample: Sample? {
         guard let window = following.window, isAttached(to: window) else { return nil }
-        let frame = following.keyboardLayoutGuide.layoutFrame
-        guard frame.height > 0 else { return nil }
-        return Sample(frame: following.convert(frame, to: window), docked: docked.keyboardLayoutGuide.layoutFrame.height > 0)
+        let guide = following.keyboardLayoutGuide.layoutFrame
+        guard guide.height > 0 else { return nil }
+        var frame = following.convert(guide, to: window)
+        let isDocked = docked.keyboardLayoutGuide.layoutFrame.height > 0, bounds = window.bounds
+        if isDocked, frame.minX >= bounds.maxX || frame.maxX <= bounds.minX,
+           let shown = KeyboardGeometryCoordinatorIOS.shared.shownKeys(in: window),
+           shown.minX <= bounds.minX + 0.5, shown.maxX >= bounds.maxX - 0.5 {
+            frame.origin.x = bounds.minX
+            frame.size.width = bounds.width
+        }
+        return Sample(frame: frame, docked: isDocked)
     }
 
     /// The keyboard's `UITrackingLayoutGuide` near/away edge state in physical order (top, right,
