@@ -1099,12 +1099,13 @@ fn lines_hide_syntax_and_carry_paragraph_styles() {
     assert_eq!(shown, vec![&(12, 15, 1)]);
     assert!(matches!(lines[2].deco, Some(Deco::Number(18, 20))));
     use exact_markdown_editor::view::flags;
-    assert_ne!(lines[3].flags & flags::COLLAPSED, 0);
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(line.flags & flags::COLLAPSED != 0, matches!(i, 3 | 5));
+    }
     assert_eq!(
         lines[4].flags & (flags::CODE | flags::CODE_FIRST | flags::CODE_LAST),
         flags::CODE | flags::CODE_FIRST | flags::CODE_LAST
     );
-    assert_ne!(lines[5].flags & flags::COLLAPSED, 0);
     assert_eq!(e.visible_text(), "Title\none\ntwo\ncode\n");
 }
 

@@ -45,8 +45,6 @@ pub(crate) struct Projection {
     pub clusters: Vec<(u32, u32)>,
     /// By paragraph start, in order.
     pub decorations: Vec<(u32, Deco)>,
-    /// Fence lines, their newline included.
-    pub collapsed: Vec<(u32, u32)>,
     prefix_sum: Vec<u32>,
 }
 
@@ -85,7 +83,6 @@ impl Projection {
                     end,
                     kind: RunKind::Prefix,
                 });
-                out.collapsed.push((start, end));
                 continue;
             }
             let listy = matches!(p.kind, K::Bullet | K::Ordered | K::Task(_));

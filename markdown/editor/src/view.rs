@@ -229,9 +229,6 @@ impl Editor {
                         .map(|k| proj.decorations[k].1);
                 }
             }
-            if proj.collapsed.iter().any(|&(s, e)| s <= a && b < e) {
-                line.flags |= flags::COLLAPSED;
-            }
             lines.push(line);
         }
         let code = |l: Option<&Line>| l.is_some_and(|l| l.flags & flags::CODE != 0);
