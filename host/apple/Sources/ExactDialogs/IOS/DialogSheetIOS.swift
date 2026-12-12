@@ -377,17 +377,43 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         host?.geometryChanged()
     }
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        #if os(iOS)
-        dialog?.presenter?.textSelection.scrolled(scrollView)
-        dialog?.presenter?.scheduleHoverReconcileAfterScroll()
-        #endif
-        host?.geometryChanged()
+        guard scrollView === scroller else { return }
         host?.contentMoved()
+        if let presenter = host?.presenter ?? dialog?.presenter {
+            #if os(iOS)
+            presenter.textSelection.scrolled(scrollView)
+            #endif
+            presenter.transformGeometry.changed()
+            presenter.videoVisibility?.changed()
+            presenter.scrollPump.scrolled(nil)
+            FrameSampler.scrolled(scrollView, in: presenter.session, person: false)
+            presenter.session?.frameHealth.trackScrolled(scrollView)
+        }
+        dialog?.repaintThrough()
+        host?.geometryChanged()
     }
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        guard scrollView === scroller, let presenter = host?.presenter ?? dialog?.presenter else { return }
+        presenter.scrollPump.dragBegan(scrollView)
         #if os(iOS)
-        dialog?.presenter?.textSelection.scrollWillBeginDragging(scrollView)
+        presenter.textSelection.scrollWillBeginDragging(scrollView)
         #endif
+        presenter.elementScrolls.userScrolled(scrollView)
+        if let session = presenter.session { session.frameHealth.beginScroll(scrollView, session: session) }
+    }
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard scrollView === scroller, !decelerate, let presenter = host?.presenter ?? dialog?.presenter else { return }
+        presenter.session?.frameHealth.endScroll(scrollView)
+        presenter.scrollPump.scrollEnded()
+    }
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        guard scrollView === scroller, let presenter = host?.presenter ?? dialog?.presenter else { return }
+        presenter.session?.frameHealth.endScroll(scrollView)
+        presenter.scrollPump.scrollEnded()
+    }
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        guard scrollView === scroller else { return }
+        (host?.presenter ?? dialog?.presenter)?.elementScrolls.revealEnded(scrollView)
     }
     override var keyCommands: [UIKeyCommand]? {
         [UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(escape))]
