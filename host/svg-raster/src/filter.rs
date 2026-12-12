@@ -726,55 +726,46 @@ fn transfer(f: &Transfer, c: f32) -> f32 {
 }
 
 /// Erode (min) or dilate (max) over a box of radius `rx × ry` pixels.
-fn morphology(img: Img, dilate: bool, rx: f32, ry: f32) -> Img {
-    // A negative radius disables the operation (Filter Effects 1 §9.17: the
-    // result is the input); on one axis it is zero there, as Chrome draws it.
-    let (rx, ry) = (rx.max(0.0), ry.max(0.0));
-    let (w, h) = (img.w as isize, img.h as isize);
-    // A window wider than the image sees past both edges from every pixel
-    // as one exactly as wide does: the same picture, bounded work.
-    let (rx, ry) = ((rx.round() as isize).min(w), (ry.round() as isize).min(h));
-    let pick = |a: f32, b: f32| if dilate { a.max(b) } else { a.min(b) };
-    let start = if dilate { 0.0 } else { 1.0 };
-    let (iw, ih, linear) = (img.w, img.h, img.linear);
-    let mut mid = Img::clear(iw, ih, linear);
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..4 {
-                let mut v = start;
-                for k in -rx..=rx {
-                    let sx = x + k;
-                    let s = if (0..w).contains(&sx) {
-                        img.px[((y * w + sx) * 4 + c) as usize]
-                    } else {
-                        0.0
-                    };
-                    v = pick(v, s);
+fn morphology(mut img: Img, dilate: bool, rx: f32, ry: f32) -> Img {
+    let (w, h) = (img.w, img.h);
+    let pixels = img.px.as_chunks_mut::<4>().0;
+    let extrema = |a: f32, b: f32| if dilate { a.max(b) } else { a.min(b) };
+    let pick = |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|c| extrema(a[c], b[c]));
+    let start = [if dilate { 0.0 } else { 1.0 }; 4];
+    for (len, lines, step, stride, radius) in [(w, h, 1, w, rx), (h, w, w, 1, ry)] {
+        // A negative radius disables that axis (Filter Effects 1 §9.17).
+        let r = (radius.max(0.0).round() as usize).min(len);
+        if pixels.is_empty() {
+            continue;
+        }
+        // Split each line into blocks one window wide. Each window combines
+        // a suffix of one block with a prefix of the next (van Herk).
+        let width = 2 * r + 1;
+        let mut suffix = vec![start; len];
+        for l in 0..lines {
+            let at = |i: usize| l * stride + i * step;
+            for (b, block) in suffix.chunks_mut(width).enumerate() {
+                let mut acc = start;
+                for (i, out) in block.iter_mut().enumerate().rev() {
+                    acc = pick(acc, pixels[at(b * width + i)]);
+                    *out = acc;
                 }
-                mid.px[((y * w + x) * 4 + c) as usize] = v;
+            }
+            // Read the right edge before overwriting the centre. Outside
+            // the image both edges see transparent black.
+            for b in (0..len + r).step_by(width) {
+                let mut prefix = start;
+                for i in b..(b + width).min(len + r) {
+                    prefix = pick(prefix, if i < len { pixels[at(i)] } else { [0.; 4] });
+                    if i >= r {
+                        let left = i.checked_sub(2 * r).map_or([0.; 4], |j| suffix[j]);
+                        pixels[at(i - r)] = pick(left, prefix);
+                    }
+                }
             }
         }
     }
-    drop(img);
-    let mut out = Img::clear(iw, ih, linear);
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..4 {
-                let mut v = start;
-                for k in -ry..=ry {
-                    let sy = y + k;
-                    let s = if (0..h).contains(&sy) {
-                        mid.px[((sy * w + x) * 4 + c) as usize]
-                    } else {
-                        0.0
-                    };
-                    v = pick(v, s);
-                }
-                out.px[((y * w + x) * 4 + c) as usize] = v;
-            }
-        }
-    }
-    out
+    img
 }
 
 /// `src`'s `from` rectangle repeated over `to`, from `from`'s corner.
@@ -988,7 +979,7 @@ mod tests {
     /// `radius` disables the primitive (the result is its input), and on one
     /// axis it acts as zero there, as Chrome draws it; never transparent.
     #[test]
-    fn negative_blur_and_morphology_values_pass_the_input_through() {
+    fn blur_and_morphology_respect_radius_and_image_edges() {
         let render = |op| {
             let mut px = square();
             run(&one(op, false), &mut px, 20, 20, SPACE);
@@ -1003,6 +994,14 @@ mod tests {
         );
         assert!(render(Op::Morphology(true, -1.0, -1.0)) == square());
         assert!(render(Op::Morphology(true, -1.0, 3.0)) == render(Op::Morphology(true, 0.0, 3.0)));
+        let mut px = render(Op::Morphology(true, 30., 30.));
+        assert!(px.as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
+        let thin = one(Op::Morphology(false, 2.5, 1.5), false);
+        run(&thin, &mut px, 20, 20, SPACE);
+        for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
+            let inside = (3..17).contains(&(i % 20)) && (2..18).contains(&(i / 20));
+            assert_eq!(p[3], if inside { 255 } else { 0 });
+        }
     }
 
     /// Filter Effects 1 §15.19: an offset moves the input by its vector,
