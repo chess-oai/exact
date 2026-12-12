@@ -371,15 +371,14 @@ function installMarkupEditor(textarea, host) {
     // keep those nodes, so the input method's autocorrect state survives.
     const patches = [];
     let selection = null, range = null, beforeRange = null, backward = false, splitHit = false, whole = false;
+    function replace(added) {
+      const end = head + removed.length, before = lines[end] ?? null;
+      for (const line of removed) line.remove();
+      for (const line of added) el.insertBefore(line, before);
+      lines = lines.slice(0, head).concat(added, lines.slice(end));
+    }
     if (!atomChange) {
-      const kept = removed.length === fresh.length && removed.every((line, i) => matches(line, fresh[i]));
-      const added = kept ? removed : fresh.map(build);
-      const before = lines[head + removed.length] ?? null;
-      if (!kept) {
-        for (const line of removed) line.remove();
-        for (const line of added) el.insertBefore(line, before);
-      }
-      lines.splice(head, removed.length, ...added);
+      if (removed.length !== fresh.length || removed.some((line, i) => !matches(line, fresh[i]))) replace(fresh.map(build));
     } else {
       selection = document.getSelection();
       range = selection?.rangeCount === 1 ? selection.getRangeAt(0) : null;
@@ -400,11 +399,7 @@ function installMarkupEditor(textarea, host) {
           || old.contains(selection.anchorNode) || old.contains(selection.focusNode))));
       if (whole) {
         patches.length = 0;
-        const rebuilt = paired ? fresh.map((d, i) => added[i] === removed[i] ? build(d) : added[i]) : added;
-        const before = lines[head + removed.length] ?? null;
-        for (const line of removed) line.remove();
-        for (const line of rebuilt) el.insertBefore(line, before);
-        lines.splice(head, removed.length, ...rebuilt);
+        replace(paired ? fresh.map((d, i) => added[i] === removed[i] ? build(d) : added[i]) : added);
       } else {
         beforeRange = range && [range.startContainer, range.startOffset, range.startContainer.length,
           range.endContainer, range.endOffset, range.endContainer.length];
@@ -422,8 +417,8 @@ function installMarkupEditor(textarea, host) {
           if (atStart && !atEnd) old.after(line);
           else old.before(line);
           old.remove();
+          lines[at] = line;
         }
-        lines.splice(head, removed.length, ...added);
       }
     }
     records = next;

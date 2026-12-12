@@ -199,6 +199,10 @@ for (const engine of engines) engineTest[engine](`${engine}: ${engine === 'webki
   }
 }, 60000);
 
+engineTest.chromium('chromium: replacing Markdown with more lines than a function can take as arguments', () => editor('chromium', '', async (_, field) => {
+  expect(await field.evaluate(el => { el.value = 'x\n'.repeat(130000); return el.childElementCount; })).toBe(130001);
+}), 60000);
+
 engineTest.chromium('chromium: a Markdown drag can copy, leave the editor or be cancelled', async () => {
   const source = 'alpha beta gamma delta';
   for (const operation of ['copy', 'outside', 'cancel-drop', 'cancel-delete', 'cancel-insert']) {
