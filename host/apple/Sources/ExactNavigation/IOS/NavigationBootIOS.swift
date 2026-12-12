@@ -22,14 +22,16 @@ extension NavigationHost {
         let splitting = p.tabs == nil ? splits(p.chosen.first) : tabWantsSplit(p.chosen.first)
         if splitting == nil { askSplitNextTurn() }
         if splitting == true { return false }
-        // Offset routes need the native owner's sibling and safe-area projection.
-        func frame(_ node: NodeView) -> CGRect {
-            guard let op = batch.ops.last(where: { $0.op == .frame && $0.id == node.id }) else { return node.frame }
+        // The batch's frame, else the placed frame: a view is drawn over a band that it or its scroller
+        // reaches (LLP 1123 D13)
+        func placed(_ node: NodeView) -> CGRect {
+            guard let op = batch.ops.last(where: { $0.op == .frame && $0.id == node.id }) else { return node.placedFrame }
             return CGRect(x: op.x, y: op.y, width: op.w, height: op.h)
         }
-        // The route's block fills the root, and its content root lies inset within it (LLP 1123 D3)
-        let bounds = CGRect(origin: .zero, size: frame(p.root).size)
-        guard !bounds.isEmpty, let route = p.chosen.last, presenter.owners.block(of: route.node.id, laid: frame(route.node)) == bounds else { return false }
+        // Offset routes need the native owner's sibling and safe-area projection. The route's block fills the root, and
+        // its content root lies inset within it (LLP 1123 D3).
+        let bounds = CGRect(origin: .zero, size: placed(p.root).size)
+        guard !bounds.isEmpty, let route = p.chosen.last, presenter.owners.block(of: route.node.id, laid: placed(route.node)) == bounds else { return false }
         // No presentation or bar may acquire an owner in the partial batch.
         func acquiresOwner(_ node: NodeView) -> Bool {
             if node.kind == "list", node.hasRowCells || node.style["appearance"]?.string != "none" { return true }
