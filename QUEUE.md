@@ -16,7 +16,6 @@ ruling, and then those that wait for a device or for a Windows or Android sessio
 ## New
 
 - **iOS search field during keyboard dismissal** (2026-12-12). Check whether `KeyboardDrag.carriedOnKeys` misses a field above a docked keyboard when UIKit leaves the guide beside the window after a back swipe. A floating keyboard beside the field must still leave it alone.
-- **iOS panel siblings** (2026-12-12). `PanelSiblingsIOS.swift` compares rows with the drawn bottom of each holder. Test a row between a route’s laid-out and drawn bottoms to see whether the comparison needs `laidOutBox`.
 - **Bar item pointer test on the folded Duo** (2026-12-12). `AgentBarPointerIOSTests.testAHostedItemBubblesPointersWithoutPressing` missed the item in one of four runs. Trace when the bar shows the item relative to the end of the push and the tap.
 - **iOS image mirror levels sit outside the raster budget** (2026-12-11). Charge Core Image and vImage alike by reserving temporary blur buffers before work starts and owning each level’s charge with its pixels until the last layer or store reference releases them.
 - **An open inline menu can leave its text cutout behind when the paragraph rewraps** (2026-12-10, iOS, also on main). Keep the lifted preview at its press-time wrap and update the source cutout from the run's current line boxes when its paint changes (`ContextMenusIOS.swift`, `TextCoverageIOS.swift`).
