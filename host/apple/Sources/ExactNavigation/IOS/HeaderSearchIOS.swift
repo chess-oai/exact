@@ -112,7 +112,7 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
                 if oldValue?.headerSearch === self { oldValue?.headerSearch = nil }
                 dropHeldValue()
                 #endif
-                acceptingDismissal = false
+                emptyingCloseRevision = nil
             }
             #if os(iOS)
             field?.headerSearch = self
@@ -140,10 +140,6 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
     private var pairedClose: Close?
     /// UIKit has already reported `didDismissSearchController` for `pairedClose`, awaiting the next projection pass.
     private var closeDismissed = false
-    /// Counts the query's changes, the person's edits and the app's writes: a close empties only the query it began with.
-    private var queryRevision = 0
-    /// `queryRevision` when an ordinary search close began; a later write or script replacement supersedes its clear.
-    private var ordinaryCloseRevision = 0
     /// Text written by a script (`setRangeText`) while a close is in flight, restored if UIKit empties the bar.
     private var scriptText: String?
     /// The bar has yet to take `value`: text was marked, or a close was in flight, when the app wrote it.
@@ -152,8 +148,13 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
     private var compositionObserver: CFRunLoopObserver?
     #endif
     private var editingCompletion: (value: String, finish: () -> Void)?
-    /// The person's close takes UIKit's emptying of the field, the platform's default, to the app.
-    private var acceptingDismissal = false
+    /// Counts the query's changes, the person's edits and the app's writes: a close empties only the query it began with.
+    private var queryRevision = 0
+    /// `queryRevision` as the person's close began, when that close takes UIKit's emptying of the field, the platform's
+    /// default, to the app; nil while no such close is in flight.
+    private var emptyingCloseRevision: Int?
+    /// The person's close still takes UIKit's emptying to the app: nothing wrote or replaced the text since it began.
+    private var closeEmpties: Bool { emptyingCloseRevision == queryRevision }
     /// The bar's text as a close began. UIKit empties its bar before editing ends, and a close that keeps the text
     /// commits this and puts it back (`restoreBarText`).
     private var closingText: String?
@@ -616,7 +617,7 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
         let sticks = field.map { f in
             f.layoutPosition == "sticky" && ["top", "bottom"].contains { f.style[$0]?.length(basis: 0) != nil }
         } ?? false
-        let closing = acceptingDismissal ? "" : closingText
+        let closing = closeEmpties ? "" : closingText
         let text = (valueOwed ? value : nil) ?? closing ?? controller.searchBar.text ?? ""
         let hides = text.isEmpty && !sticks && !backgroundedAtTop
         if item.hidesSearchBarWhenScrolling != hides {
@@ -631,10 +632,10 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
         bindEditor()
         if paired { settleCompletedCloseIfSafe() }
         // A close this reopening supersedes does not put its text back itself
-        let kept = acceptingDismissal ? nil : closingText
+        let kept = closeEmpties ? nil : closingText
         #endif
         // Reopening supersedes an older dismissal, whose end UIKit may not report
-        acceptingDismissal = false
+        emptyingCloseRevision = nil
         dismissing = false
         closingItself = false
         closingText = nil
@@ -770,16 +771,12 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
         // dialog's keeps it open. Otherwise the close takes UIKit's emptying, the platform's default. A host's own
         // close, a route going and a sheet moving keep the text.
         let persons = !closingItself && editingCompletion == nil && host?.changing == false && host?.presenter.modalHost.inTransition == false
+        // Read the revision before `cancel` runs: a value write or script replacement inside it, or later in the close,
+        // supersedes the emptying
+        let revision = queryRevision
+        emptyingCloseRevision = persons && !cancelKeepsText() ? revision : nil
         #if os(iOS)
-        ordinaryCloseRevision = queryRevision
-        #endif
-        acceptingDismissal = persons && !cancelKeepsText()
-        #if os(iOS)
-        // A value write or script replacement inside `cancel` supersedes the close's default emptying.
-        if acceptingDismissal {
-            if queryRevision == ordinaryCloseRevision { dropHeldValue() }
-            else { acceptingDismissal = false }
-        }
+        if closeEmpties { dropHeldValue() }
         #endif
         // The keyboard leaves as the search begins to close, as SwiftUI's `searchable` takes it: closed by its close
         // button, UIKit's integrated bar keeps its field the first responder until the field's view goes at the
@@ -797,17 +794,12 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
         }
         #endif
         dismissing = false
-        let accepts = acceptingDismissal
-        acceptingDismissal = false
+        let empties = closeEmpties
+        emptyingCloseRevision = nil
         closingItself = false
         let kept = closingText
         closingText = nil
-        #if os(iOS)
-        let stillUnchanged = queryRevision == ordinaryCloseRevision
-        #else
-        let stillUnchanged = true
-        #endif
-        if accepts, stillUnchanged {
+        if empties {
             let text = search.searchBar.text ?? ""
             searchBar(search.searchBar, textDidChange: text)
             if let field, let presenter = host?.presenter, presenter.views[field.id] === field {
@@ -816,9 +808,9 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
             }
         }
         #if os(iOS)
-        restoreBarText(accepts ? nil : kept)
+        restoreBarText(empties ? nil : kept)
         #else
-        if !accepts, let field, let value = field.props["value"] ?? kept, search.searchBar.text != value {
+        if !empties, let field, let value = field.props["value"] ?? kept, search.searchBar.text != value {
             // The field keeps its value; UIKit emptied its bar. Written once the search is closed, so the bar stays
             // closed, holding the text, and shows it again when the person opens it.
             search.searchBar.text = value
@@ -974,14 +966,9 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
             let kept = closingText
             let movingValue: String? = nil
             #endif
-            #if os(iOS)
-            let stillUnchanged = queryRevision == ordinaryCloseRevision
-            #else
-            let stillUnchanged = true
-            #endif
-            let closingValue = acceptingDismissal && stillUnchanged ? "" : kept
+            let closingValue = closeEmpties ? "" : kept
             let value = completion?.value ?? (dismissing ? closingValue : movingValue ?? bar.text) ?? ""
-            if completion == nil, dismissing, acceptingDismissal, stillUnchanged { searchBar(bar, textDidChange: value) }
+            if completion == nil, dismissing, closeEmpties { searchBar(bar, textDidChange: value) }
             presenter.fieldSelections.endCompositionBeforeBlur(field, value: value)
             #if os(iOS)
             if !dismissing { flushOwedValue() }
@@ -1025,8 +1012,8 @@ extension HeaderSearch: UISearchResultsUpdating {
             // UIKit needs its reset to collapse an integrated button's field back into the button
             if #available(iOS 26.0, *), search.searchBarPlacement == .integratedButton { return }
             writeBarText(text)
-        } else if acceptingDismissal {
-            // UIKit resets the query before ending editing, without the bar's text-change callback
+        } else if closeEmpties {
+            // UIKit resets the query without the bar's text-change callback
             searchBar(search.searchBar, textDidChange: search.searchBar.text ?? "")
         }
     }

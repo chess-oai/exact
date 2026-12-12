@@ -395,6 +395,7 @@ final class SearchKeyboardIOSTests: XCTestCase {
         draft.search.controller.isActive = false
         waitForDismissal(draft)
         XCTAssertEqual(draft.bar.text, "kept-value", "didDismissSearchController must keep script-replaced text")
+        XCTAssertEqual(draft.slot("heard") as? String, "kept-value", "the app hears the replacement, not the close's emptying")
 
         // 2. `setRangeText` from the field's `cancel` action, which the search's own `willDismissSearchController` runs
         //    before it decides whether the close empties the field and before it resigns the editor
