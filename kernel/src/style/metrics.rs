@@ -292,7 +292,8 @@ mod tests {
             assert_eq!(value(m, Column::Mac), mac, "{name} on the Mac");
         }
         // iOS's grouped row minimum heights follow UIKit's Dynamic Type ramp (LLP 1084 §2).
-        for name in ["grouped-row-min-height", "grouped-stack-min-height"] {
+        let dynamic_heights = ["grouped-row-min-height", "grouped-stack-min-height"];
+        for name in dynamic_heights {
             let m = metric(name);
             assert_eq!(
                 value(m, Column::Ios),
@@ -329,8 +330,8 @@ mod tests {
         assert_eq!(card.resolve(false), crate::style::Color(0xf9f9_f9ff));
         assert_eq!(card.resolve(true), crate::style::Color(0x2727_27ff));
         assert!(matches!(card, crate::ColorValue::Platform(_)));
-        // The first web look keeps iOS's metrics except title-heading
-        // emphasis, which native text styles supply themselves.
+        // Apart from the row heights above, the web differs from iOS only
+        // in heading weights, which native text styles supply
         for m in METRICS {
             let emphasis = match m.name {
                 "heading-title-weight" => Some(700.0),
@@ -350,7 +351,7 @@ mod tests {
                     "{}",
                     m.name
                 );
-            } else {
+            } else if !dynamic_heights.contains(&m.name) {
                 assert_eq!(m.web(), m.ios(), "{}", m.name);
             }
         }
