@@ -8,18 +8,18 @@ const source = readFileSync(new URL('../gpu-glue.js', import.meta.url), 'utf8');
 test('asset fetches have at most eight simultaneous requests', async () => {
   let active = 0, peak = 0;
   const release = [];
-  const entry = {id: 1, view: 1};
-  let names = Array.from({length: 32}, (_, i) => `${i}.model`);
-  const gpu = {gpu_assets: () => JSON.stringify({requests:names.splice(0),retired:[]}), gpu_asset: () => true};
+  const names = Array.from({length: 32}, (_, i) => `${i}.model`);
   const fetch = () => { peak = Math.max(peak, ++active); return new Promise(resolve => release.push(() => {
     active--; resolve(new Response(new Uint8Array(1)));
   })); };
-  const api = assetDelivery({getModule:()=>gpu, live:()=>entry, fetch, baseURI:()=> 'http://fixture/'});
-  api.assets(entry);
-  const firstPeak = peak;
+  const api = harness({names, fetch});
+  let scans = 0;
+  api.assetFlights[Symbol.iterator] = function () { scans++; return this.values(); };
+  api.assets(api.entry);
+  expect(scans).toBeLessThan(8);
+  expect(peak).toBe(8);
   while (api.assetFlights.size) { for (const finish of release.splice(0)) finish(); await new Promise(r=>setTimeout(r,0)); }
-  expect(firstPeak).toBeLessThanOrEqual(8);
-  expect(peak).toBeLessThanOrEqual(8);
+  expect(peak).toBe(8);
 });
 test('a failed cosmetic never gets a first-frame stamp or repeated state serialization', () => {
   let reads = 0;
@@ -376,18 +376,16 @@ test('dev assets obey the same pre-copy byte limit', async () => {
 });
 test('retirement cancels queued and active names beyond 256 assets', async () => {
   const names = Array.from({length:300},(_,i)=>`${i}.model`);
-  const api = harness({names, fetch: (_, {signal}) => new Promise((_, reject) => signal.addEventListener('abort',()=>reject(new Error('aborted'))))});
+  const api = harness({names:[...names, ...names], fetch: (_, {signal}) => new Promise((_, reject) => signal.addEventListener('abort',()=>reject(new Error('aborted'))))});
   api.assets(api.entry);
-  const count = api.assetFlights.size;
+  expect(api.assetFlights.size).toBe(300);
   api.retire('0.model'); api.retire('20.model'); api.assets(api.entry);
   await new Promise(r=>setTimeout(r,0));
-  const remaining = [...api.assetFlights].map(f=>f.name);
+  const remaining = [...api.assetFlights];
+  expect(remaining.map(f=>f.name)).toEqual(names.filter((_,i)=>i!==0 && i!==20));
   api.cancelAssets(api.entry);
-  await Promise.all([...api.assetFlights].map(f=>f.promise));
-  expect(count).toBe(300);
+  await Promise.all(remaining.map(f=>f.promise));
   expect(api.failed).toEqual([]);
-  expect(remaining).not.toContain('0.model');
-  expect(remaining).not.toContain('20.model');
 });
 
 test('deferred open retains its carrier and a late refusal journals once', async () => {
