@@ -226,11 +226,20 @@ final class GalleryUITests: XCTestCase {
         XCTAssertTrue(card.waitForExistence(timeout: 10))
         // A container is never hittable itself, so its middle says whether it is on screen, clear of the bars
         let scroll = app.otherElements["gallery"].firstMatch, shown = app.windows.firstMatch.frame.insetBy(dx: 0, dy: 60)
-        let middle = { (e: XCUIElement) in CGPoint(x: e.frame.midX, y: e.frame.midY) }
-        for _ in 0..<10 where !(shown.contains(middle(card)) && shown.contains(middle(zone))) {
-            if middle(zone).y > shown.maxY { scroll.swipeUp(velocity: .slow) } else { scroll.swipeDown(velocity: .slow) }
+        // A full swipe can jump past the narrow span where both centers fit. Drag their midpoint to the center
+        // of the window, starting in the page margin so the scroll does not lift a card.
+        let origin = app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+        func visible(_ frame: CGRect) -> Bool { shown.contains(CGPoint(x: frame.midX, y: frame.midY)) }
+        for _ in 0..<10 {
+            let source = card.frame, target = zone.frame
+            if visible(source) && visible(target) { break }
+            let distance = (source.midY + target.midY) / 2 - shown.midY
+            let limit = shown.height / 2
+            let offset = min(limit, max(-limit, distance))
+            let start = origin.withOffset(CGVector(dx: scroll.frame.minX + 8, dy: shown.midY + offset / 2))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -offset)), withVelocity: .slow, thenHoldForDuration: 0.25)
         }
-        XCTAssertTrue(shown.contains(middle(card)) && shown.contains(middle(zone)), "the card and the zone are both on screen: card \(card.frame), zone \(zone.frame)")
+        XCTAssertTrue(visible(card.frame) && visible(zone.frame), "the card and the zone are both on screen: card \(card.frame), zone \(zone.frame)")
         card.press(forDuration: 1.2, thenDragTo: zone)
         let text = app.staticTexts["drop-text"]
         XCTAssertTrue(text.waitForExistence(timeout: 10), "the drop arrived")
