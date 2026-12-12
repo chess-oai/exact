@@ -2,12 +2,13 @@
 // host/web-js/check.js's observations and a capture's pixels): one fixture view per finding class, found on the page in
 // each scheme and absent from a page that has none; and a screenshot shows a transition where it ends, unless filmed.
 import { afterAll, test, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
+import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { checkOp, judge, ratio } from '../../scripts/agent-check.mjs';
 import { decodePng, encodePng } from '../../scripts/png.mjs';
 import { serveBuildTree } from './serve.mjs';
@@ -1304,3 +1305,86 @@ test('check judges only the topmost open modal dialog and ignores inert content 
     expect(reversedSeen.has('page-title')).toBe(false);
   } finally { await session.close(); }
 }, 120000);
+
+// #4169: CSS Text 3 §4.1.3 hangs preserved trailing spaces, tabs and ideographic spaces at line ends under
+// `white-space: pre-wrap` without overflowing the box; real visible overflow must still report `clipped`.
+test('pre-wrap hanging trailing spaces are not clipped, while real visible overflow still is', async () => {
+  const webDir = resolve(ROOT, 'host/web'), webJsDir = resolve(ROOT, 'host/web-js');
+  const html = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+    html { font-size: 53px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { margin: 0; background: #fff; color: #10201c; }
+    .col { display: flex; flex-direction: column; padding: 4px 22px; }
+    .bubble { max-width: 86%; padding: 10px 15px; border-radius: 20px; box-sizing: border-box; }
+    .chat { display: block; font-size: ${16 / 17}rem; line-height: 1.4375; white-space: pre-wrap; overflow-wrap: break-word; }
+    .box { width: 120px; font-size: 20px; line-height: 1.4; white-space: pre-wrap; }
+    .clip { overflow: hidden; }
+  </style><div id="exact-root">
+    <div class="col" style="align-items:flex-end"><div class="bubble" style="background:#245c46"><span data-exact-text id="mine" class="chat" style="color:#fff">What should I look for on the sugar kelp?</span></div></div>
+    <div class="col" style="align-items:flex-start"><div class="bubble" style="background:#e9e9eb"><span data-exact-text id="theirs" class="chat">Hold it up to the light and look for the ruffled edge.</span></div></div>
+    <div data-exact-text id="soft-spaces" class="box">hello world          next</div>
+    <div data-exact-text id="soft-tabs" class="box">hello world\t\t\tnext</div>
+    <div data-exact-text id="soft-u3000" class="box">hello world\u3000\u3000\u3000\u3000\u3000next</div>
+    <div data-exact-text id="hard-spaces" class="box">hello world          \nnext          </div>
+    <div data-exact-text id="clipped-prewrap" class="box clip">hello world          next</div>
+    <div id="clip-wrap" class="clip" style="width:120px"><div data-exact-text id="parent-clip" class="box">hello world          next</div></div>
+    <div id="folded-wrap" class="clip" style="width:120px;font-size:20px;line-height:1.4"><span data-exact-text id="folded-prewrap" style="display:contents;white-space:pre-wrap">hello world          next</span></div>
+    <div data-exact-text id="spans-prewrap" class="box"><span>hello world</span><span>          </span><span>next</span></div>
+    <div data-exact-text id="nested-prewrap" class="box" style="white-space:normal"><span style="white-space:pre-wrap">hello world          next</span></div>
+    <div data-exact-text id="leading-tabs" class="box">\t\t\t\thello</div>
+    <div data-exact-text id="rtl-prewrap" class="box" dir="rtl">hello world          next</div>
+    <div data-exact-text id="align-right" style="width:268px;font-size:49.88px;line-height:1.4;white-space:pre-wrap;text-align:right">What should I look for on the sugar kelp?</div>
+    <div data-exact-text id="align-center" style="width:268px;font-size:49.88px;line-height:1.4;white-space:pre-wrap;text-align:center">What should I look for on the sugar kelp?</div>
+    <div data-exact-text id="over-word" class="box">supercalifragilisticexpialidocious</div>
+    <div data-exact-text id="over-word-clip" class="box clip">supercalifragilisticexpialidocious</div>
+    <div data-exact-text id="over-mixed" class="box">hello world          supercalifragilisticexpialidocious</div>
+    <div data-exact-text id="over-rtl" class="box" dir="rtl">supercalifragilisticexpialidocious</div>
+    <div data-exact-text id="over-nbsp" class="box">hello world\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0next</div>
+    <div data-exact-text id="over-height" class="box" style="height:20px">hello world next</div>
+    <div data-exact-text id="over-pre" class="box" style="white-space:pre">hello world this overflows</div>
+    <div data-exact-text id="over-nested-pre" class="box"><span style="white-space:pre">hello world this overflows</span></div>
+    <div data-exact-text id="over-nowrap" class="box" style="white-space:nowrap">hello world this overflows</div>
+    <div data-exact-text id="over-atomic" class="box">hi <span style="display:inline-block;width:140px;height:16px"></span></div>
+    <div data-exact-text id="over-img" class="box">hi <img width="140" height="16" alt="" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div>
+    <div data-exact-text id="over-inline-pad" class="box"><span style="padding:0 12px;border:2px solid #000">hello world          </span>next</div>
+  </div>`;
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/') return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    if (path === '/navigation.js') return new Response(Bun.file(resolve(webDir, 'navigation.js')), { headers: { 'content-type': 'text/javascript' } });
+    if (path.startsWith('/navigation/')) return new Response(Bun.file(resolve(webDir, path.slice(1))), { headers: { 'content-type': 'text/javascript' } });
+    for (const base of [webJsDir, webDir]) {
+      const file = resolve(base, path.slice(1));
+      if (existsSync(file)) return new Response(Bun.file(file), { headers: { 'content-type': 'text/javascript' } });
+    }
+    return new Response('', { status: 404 });
+  } });
+  const browser = await suiteBrowser('chromium');
+  const page = await browser.newPage({ viewport: { width: 390, height: 2600 } });
+  try {
+    await page.goto(server.url.href);
+    const obs = await page.evaluate(async () => {
+      const { observe } = await import('/check.js');
+      const views = new Map([...document.querySelectorAll('#exact-root [id]')].map((el) => [el.id, el]));
+      return observe(views);
+    });
+    const clipped = judge(obs, null).filter((f) => f.kind === 'clipped').map((f) => f.id).sort();
+    expect(clipped).toEqual([
+      'over-atomic', 'over-height', 'over-img', 'over-inline-pad', 'over-mixed',
+      'over-nbsp', 'over-nested-pre', 'over-nowrap', 'over-pre', 'over-rtl', 'over-word', 'over-word-clip',
+    ]);
+    // Every fitting pre-wrap bubble keeps its ink inside its box, not past the hanging space.
+    for (const id of ['mine', 'theirs', 'soft-spaces', 'soft-tabs', 'soft-u3000', 'hard-spaces', 'clipped-prewrap', 'parent-clip', 'folded-prewrap', 'spans-prewrap', 'nested-prewrap', 'leading-tabs', 'rtl-prewrap', 'align-right', 'align-center']) {
+      const it = obs.items.find((x) => x.id === id);
+      expect(it, id).toBeDefined();
+      expect(it.over, id).toBeUndefined();
+      expect(it.cut, id).toBeUndefined();
+      if (it.ink) {
+        expect(it.ink.x, id).toBeGreaterThanOrEqual(it.x - 0.5);
+        expect(it.ink.x + it.ink.w, id).toBeLessThanOrEqual(it.x + it.w + 0.5);
+      }
+    }
+  } finally {
+    await page.close();
+    server.stop(true);
+  }
+}, 30_000);

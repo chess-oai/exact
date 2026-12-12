@@ -13,6 +13,107 @@ const CONTROL = 'button, a[href], input:not([type="hidden"]), select, textarea, 
 const AGENT_SIZED = 'input[type="checkbox"], input[type="radio"], input[type="range"], input[type="color"], input[type="date"], input[type="time"], input[type="datetime-local"], select, progress';
 const SIZE = ['width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'padding-top', 'padding-bottom', 'padding-left', 'padding-right', 'padding-inline-start', 'padding-inline-end', 'flex-basis'];
 const isControl = el => el.matches(CONTROL) && !el.parentElement?.closest('button, a[href]');
+// CSS Text 3 §4.1.3: under `white-space: pre-wrap`, preserved spaces (U+0020), tabs (U+0009) and
+// ideographic spaces (U+3000) at a line's end hang without overflowing the box, whereas `Range`
+// still includes their advance past the line box. Exclude them from the horizontal ink bounds.
+const HANGING_WS = /[ \t\u3000]/;
+const REPLACED_INLINE = /^(img|svg|canvas|video|audio|iframe|picture|object|embed|input|select|textarea|button|progress|meter)$/;
+const isHangingOrBreak = (ch) => ch === ' ' || ch === '\t' || ch === '\u3000' || ch === '\r' || ch === '\n';
+const hasPreWrap = (node, cs) => cs.whiteSpace === 'pre-wrap'
+  || (node.childElementCount > 0 && [...node.querySelectorAll('*')].some((d) => getComputedStyle(d).whiteSpace === 'pre-wrap'));
+
+function textInk(el, cs = getComputedStyle(el), bounds = null) {
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const full = range.getBoundingClientRect();
+  if (!full.width || !full.height || cs.writingMode !== 'horizontal-tb'
+      || !HANGING_WS.test(el.textContent ?? '') || !hasPreWrap(el, cs)) return full;
+  if (bounds && full.left >= bounds.left - 0.5 && full.right <= bounds.right + 0.5) return full;
+  let minL = Infinity, maxR = -Infinity;
+  const include = (r) => {
+    if (r.width > 0 && r.height > 0) {
+      if (r.left < minL) minL = r.left;
+      if (r.right > maxR) maxR = r.right;
+    }
+  };
+  const measurePreWrap = (node, style, padL, padR) => {
+    const s = node.data;
+    // Skip the single-line `getClientRects()` shortcut when line-height < 2 px, where stacked
+    // lines share nearly the same `top`/`bottom` and could be mistaken for one line.
+    const allowSingle = style.writingMode === 'horizontal-tb'
+      && (style.lineHeight === 'normal' || parseFloat(style.lineHeight) >= 2);
+    const visit = (a, b) => {
+      while (a < b && isHangingOrBreak(s[a])) a++;
+      while (b > a && isHangingOrBreak(s[b - 1])) b--;
+      if (a >= b) return;
+      range.setStart(node, a);
+      range.setEnd(node, b);
+      const bound = range.getBoundingClientRect();
+      if (bound.width <= 0 || bound.height <= 0 || (bound.left >= minL && bound.right <= maxR)) return;
+      if (bounds && bound.left - padL >= bounds.left - 0.5 && bound.right + padR <= bounds.right + 0.5) {
+        include(bound);
+        return;
+      }
+      // A single-line range whose ends are non-whitespace cannot contain line-end hanging whitespace.
+      if (allowSingle && !/[\r\n]/.test(s.slice(a, b))) {
+        let minT = Infinity, maxT = -Infinity, minB = Infinity, maxB = -Infinity;
+        for (const rc of range.getClientRects()) {
+          if (rc.width <= 0 || rc.height <= 0) continue;
+          if (rc.top < minT) minT = rc.top;
+          if (rc.top > maxT) maxT = rc.top;
+          if (rc.bottom < minB) minB = rc.bottom;
+          if (rc.bottom > maxB) maxB = rc.bottom;
+        }
+        if (minT <= maxT && maxT - minT < 1 && maxB - minB < 1) { include(bound); return; }
+      }
+      const mid = (a + b) >> 1;
+      let split = -1;
+      for (let d = 0; mid - d >= a || mid + d < b; d++) {
+        if (mid + d < b && isHangingOrBreak(s[mid + d])) { split = mid + d; break; }
+        if (mid - d >= a && isHangingOrBreak(s[mid - d])) { split = mid - d; break; }
+      }
+      if (split < 0) { include(bound); return; }
+      visit(a, split);
+      visit(split + 1, b);
+    };
+    visit(0, s.length);
+  };
+  const walk = (node, style, padL = 0, padR = 0) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        if (style.whiteSpace === 'pre-wrap') measurePreWrap(child, style, padL, padR);
+        else { range.selectNodeContents(child); include(range.getBoundingClientRect()); }
+      } else if (child.nodeType === 1) {
+        const ccs = getComputedStyle(child);
+        if (ccs.display === 'none' || child.localName === 'br' || child.localName === 'wbr') continue;
+        if ((ccs.display !== 'inline' && ccs.display !== 'contents') || REPLACED_INLINE.test(child.localName)) {
+          include(child.getBoundingClientRect());
+          continue;
+        }
+        const cPadL = ccs.display === 'inline' ? (parseFloat(ccs.paddingLeft) || 0) + (parseFloat(ccs.borderLeftWidth) || 0) : 0;
+        const cPadR = ccs.display === 'inline' ? (parseFloat(ccs.paddingRight) || 0) + (parseFloat(ccs.borderRightWidth) || 0) : 0;
+        if (cPadL || cPadR) {
+          const sr = child.getBoundingClientRect();
+          if (!HANGING_WS.test(child.textContent ?? '') || !hasPreWrap(child, ccs)) { include(sr); continue; }
+          const prevL = minL, prevR = maxR;
+          minL = Infinity; maxR = -Infinity;
+          walk(child, ccs, padL + cPadL, padR + cPadR);
+          if (minL < maxR) {
+            minL = Math.min(prevL, Math.max(sr.left, minL - cPadL));
+            maxR = Math.max(prevR, Math.min(sr.right, maxR + cPadR));
+          } else {
+            minL = prevL; maxR = prevR;
+          }
+        } else {
+          walk(child, ccs, padL, padR);
+        }
+      }
+    }
+  };
+  walk(el, cs);
+  if (minL >= maxR) return full;
+  return { left: minL, right: maxR, top: full.top, bottom: full.bottom, width: maxR - minL, height: full.height, x: minL, y: full.top };
+}
 
 // The browser lays the slop pseudo-element out from its containing block's padding edge.
 // A box with its used insets gives its bounds through transforms and scroll offsets too:
@@ -103,9 +204,9 @@ export function observe(views, inactive = () => false) {
   // Folded text has line boxes but no element box. Its nearest box controls rendering; its own visibility can
   // override that box's, as an ordinary descendant's can.
   const box = el => {
-    if (!el.hasAttribute('data-exact-text') || getComputedStyle(el).display !== 'contents') return el.getBoundingClientRect();
-    const words = document.createRange(); words.selectNodeContents(el);
-    return words.getBoundingClientRect();
+    const cs = el.hasAttribute('data-exact-text') ? getComputedStyle(el) : null;
+    if (!cs || cs.display !== 'contents') return el.getBoundingClientRect();
+    return textInk(el, cs);
   };
   const shown = (el, b, allowEmpty = false) => {
     let rendered = el;
@@ -430,8 +531,7 @@ export function observe(views, inactive = () => false) {
         const dx = el.scrollWidth - el.clientWidth, dy = el.scrollHeight - el.clientHeight;
         if (dx > 1 || dy > 1) { item.over = [Math.max(0, dx), Math.max(0, dy)]; item.clips = true; }
       } else {
-        const range = document.createRange(); range.selectNodeContents(el);
-        const rr = range.getBoundingClientRect();
+        const rr = cs.display === 'contents' ? b : textInk(el, cs, b);
         if (rr.width && rr.height) {
           ink = rr;
           const dx = Math.max(rr.right - b.right, b.left - rr.left), dy = Math.max(rr.bottom - b.bottom, b.top - rr.top);
