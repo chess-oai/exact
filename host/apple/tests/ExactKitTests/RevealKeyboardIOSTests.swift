@@ -470,8 +470,11 @@ final class RevealKeyboardIOSTests: XCTestCase {
         let route = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "route-home" })
         // Measure `laidOutBox`: the route's covering frame may extend through the keyboard layer for a reaching vertical scroller (LLP 1123 D13)
         let bottom = { route.convert(route.laidOutBox, to: nil).maxY }
-        let safeBottom = window.bounds.height - host.view.safeAreaInsets.bottom
-        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "the whole safe window without a keyboard")
+        // The home tab ends above a bottom tab bar. On a Duo the bar can stand beside it instead.
+        let controller = try XCTUnwrap(p.navigationHost.controllers[route.id])
+        let surface = try XCTUnwrap(controller.viewIfLoaded)
+        let safeBottom = surface.convert(surface.safeAreaLayoutGuide.layoutFrame, to: nil).maxY
+        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "the whole safe area of the route without a keyboard")
         setKeyboard(p, top: 574)
         spin(0.3)
         XCTAssertEqual(p.viewportSize, window.bounds.size, "native navigation keeps the application root full-size")
@@ -490,7 +493,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertEqual(p.keyboardPolicy, "resizes-visual")
         setKeyboard(p, top: 574)
         spin(0.3)
-        let scrollport = try XCTUnwrap(p.navigationHost.controllers[route.id]?.contentViewport)
+        let scrollport = try XCTUnwrap(controller.contentViewport)
         XCTAssertEqual(scrollport.contentInset.bottom, 300, accuracy: 0.5, "the route's scrollport takes the overlap")
         XCTAssertEqual(p.viewport.contentInset.bottom, 0, "the outer page gains no keyboard range")
         XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "laid out as without a keyboard")
