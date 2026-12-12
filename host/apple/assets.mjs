@@ -760,6 +760,17 @@ export function helperEntitlements(bundle, manifest, compat, order) {
   return signed;
 }
 
+/** The App Sandbox entitlements a sandboxed build signs the app with (LLP 1030.005 D2): the bake's
+ * `reach.sandboxEntitlements`, each true. Any of `reach.sandboxRefusals` refuses the build, all named at once. */
+export function sandboxEntitlements(compat) {
+  const refusals = compat?.reach?.sandboxRefusals ?? [];
+  if (refusals.length) throw new Error(`grant-sandbox: the Mac App Store sandbox cannot take ${refusals.length === 1 ? 'this line' : 'these lines'} (LLP 1030.005 D2); a Developer ID build keeps them:\n  ${refusals.join('\n  ')}`);
+  const keys = compat?.reach?.sandboxEntitlements;
+  if (!Array.isArray(keys) || !keys.includes('com.apple.security.app-sandbox'))
+    throw new Error('grant-sandbox: the bake lacks com.apple.security.app-sandbox. Rebuild with this checkout.');
+  return Object.fromEntries(keys.map((key) => [key, true]));
+}
+
 /** The release's signature walk: every path `signingOrder` names, innermost first, with `identity`, the hardened
  *  runtime (unless `hardened` is false: an ad hoc store build's, LLP 1030.005 D4) and `timestamp`. The app carries
  *  `macReleaseEntitlements`, a helper a runtime grant names its own (`helperEntitlements`), and an app extension
@@ -789,7 +800,7 @@ export function signRelease(bundle, { compat, manifest, identity, id, scratch, t
   // What the build signed under its embedded macOS profile (LLP 1133.010 D7), kept as the build chose it.
   if (existsSync(resolve(bundle, 'Contents/embedded.provisionprofile'))) Object.assign(widgets, profileEntitlements(bundle));
   if (store || sandbox) {
-    Object.assign(widgets, Object.fromEntries((compat?.reach?.sandboxEntitlements ?? []).map((key) => [key, true])));
+    Object.assign(widgets, sandboxEntitlements(compat));
     const helper = plistFile({ 'com.apple.security.app-sandbox': true, 'com.apple.security.inherit': true });
     for (const path of order) {
       if (path === bundle || plists.has(path) || /\.appex\//.test(path)) continue;

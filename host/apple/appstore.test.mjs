@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { listIdentities, preflight, ascValidation, debuggable, entitlementLines, appstore } from './appstore.mjs';
 import { signRelease, signedEntitlements, plistFile } from './assets.mjs';
-import { macSigning, macProfile, macProfileIdentity, shareStoreProfile, sandboxEntitlements } from './presence.mjs';
+import { macSigning, macProfile, macProfileIdentity, shareStoreProfile } from './presence.mjs';
 import { macWidgetProfiles, macWidgetSigning, widgetSigningTeam, widgetId } from './widgets.mjs';
 import { shareId } from './extensions.mjs';
 
@@ -74,15 +74,11 @@ test('Apple\'s validation runs with a whole App Store Connect key, is skipped wi
 
 test('a line the sandbox cannot take refuses the store build, every one named', () => {
   const compat = { reach: { sandboxEntitlements: ['com.apple.security.app-sandbox'], sandboxRefusals: ['`process.spawn path:t3`: the Mac App Store sandbox runs no program outside the app\'s bundle', '`env.read login:PATH`: …'] } };
-  expect(() => sandboxEntitlements(compat)).toThrow(/^grant-sandbox: the Mac App Store sandbox cannot take these lines \(LLP 1030\.005 D2\); a Developer ID build keeps them:\n  `process\.spawn path:t3`: .*\n  `env\.read login:PATH`/);
-  expect(() => macSigning({ ...app, manifest: {} }, compat, { current: SHA, distribution: true, store: 'appstore' })).toThrow(/^grant-sandbox/);
-  expect(sandboxEntitlements({ reach: { sandboxEntitlements: ['com.apple.security.app-sandbox'], sandboxRefusals: [] } })).toEqual({ 'com.apple.security.app-sandbox': true });
-  // `mac --sandbox` refuses the same lines, and signs the dev server's connection besides, ad hoc and with no profile.
-  expect(() => macSigning({ ...app, manifest: {} }, compat, { current: '-', sandboxed: true })).toThrow(/^grant-sandbox/);
-  const development = macSigning({ ...app, manifest: {} }, { inputs: { grantCeiling: '' }, reach: { profileEntitlements: [], sandboxEntitlements: ['com.apple.security.app-sandbox'], sandboxRefusals: [] } },
-    { current: '-', sandboxed: true, log: () => {} });
-  expect(development.sandbox).toEqual({ 'com.apple.security.app-sandbox': true, 'com.apple.security.network.client': true });
-  expect(development.provisioning).toBeNull();
+  expect(() => macSigning(app, compat, { current: SHA, distribution: true, store: 'appstore' })).toThrow(/^grant-sandbox: the Mac App Store sandbox cannot take these lines \(LLP 1030\.005 D2\); a Developer ID build keeps them:\n  `process\.spawn path:t3`: .*\n  `env\.read login:PATH`/);
+  const develop = receipt => macSigning(app, receipt, { current: '-', sandboxed: true, log: () => {} });
+  expect(() => develop(compat)).toThrow(/^grant-sandbox/);
+  expect(() => develop({ reach: { sandboxEntitlements: ['com.apple.security.network.client'] } })).toThrow(/grant-sandbox: .*app-sandbox/);
+  expect(develop(sandboxed)).toEqual(expect.objectContaining({ provisioning: null, sandbox: { 'com.apple.security.app-sandbox': true, 'com.apple.security.network.client': true } }));
 });
 
 // Synthetic App Store and Developer ID profiles of one team; the Developer ID ones live longer, so only the method
@@ -152,9 +148,10 @@ test('the store signs each part for its role: the app sandboxed, a helper inheri
     const { at, extension, group } = bundle(dir, { ExactShareGroup: `${TEAM}.${app.id}.widgets` });
     const compat = { inputs: { store: { L: '0' } }, reach: { entitlements: [], sandboxEntitlements: ['com.apple.security.app-sandbox', 'com.apple.security.network.client'],
       sandboxSources: { 'com.apple.security.app-sandbox': ['any app'], 'com.apple.security.network.client': ['net.fetch https://api.example'] } } };
-    const scratch = join(dir, 'scratch');
-    mkdirSync(scratch);
-    const order = signRelease(at, { compat, manifest: {}, identity: '-', id: app.id, scratch, store: true, hardened: false, timestamp: ['--timestamp=none'] });
+    const options = { manifest: {}, identity: '-', id: app.id, scratch: dir, timestamp: ['--timestamp=none'] };
+    expect(() => signRelease(at, { ...options, sandbox: true, compat: { reach: { sandboxEntitlements: [] } } })).toThrow(/grant-sandbox: .*app-sandbox/);
+    expect(() => signRelease(at, { ...options, store: true, compat: {} })).toThrow(/grant-sandbox: .*app-sandbox/);
+    const order = signRelease(at, { ...options, store: true, hardened: false, compat });
     const signed = Object.fromEntries(signedEntitlements(order).map(({ path, entitlements }) => [path.slice(at.length + 1) || 'app', entitlements]));
     expect(signed.app).toEqual({ 'com.apple.security.app-sandbox': true, 'com.apple.security.network.client': true, 'com.apple.security.application-groups': [group] });
     expect(signed['Contents/Helpers/tool']).toEqual({ 'com.apple.security.app-sandbox': true, 'com.apple.security.inherit': true });
@@ -169,7 +166,7 @@ test('the store signs each part for its role: the app sandboxed, a helper inheri
     Bun.spawnSync(['codesign', '--force', '--sign', '-', '--entitlements', ent, join(at, 'Contents/Helpers/tool')]);
     expect(debuggable(signedEntitlements(order))).toEqual([join(at, 'Contents/Helpers/tool')]);
     // A Developer ID release keeps the share extension's entitlements and the app's group too, and signs no sandbox.
-    signRelease(at, { compat, manifest: {}, identity: '-', id: app.id, scratch, timestamp: ['--timestamp=none'] });
+    signRelease(at, { ...options, compat });
     const release = signedEntitlements([extension, at]);
     expect(release[0].entitlements['com.apple.security.application-groups']).toEqual([group]);
     expect(release[1].entitlements).toEqual({ 'com.apple.security.application-groups': [group] });

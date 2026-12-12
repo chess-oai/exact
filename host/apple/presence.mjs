@@ -12,6 +12,7 @@
 // reports; a release build with a line it cannot keep is refused.
 import { installedProfiles, decodeProfile, profilesFor, byExpiry, signedEnvironment, allowsEntitlement, profileMisfit, macHardwareID, METHODS, identity, profileIdentity, developmentIdentities } from './devices.mjs';
 import { widgetSigningTeam, macWidgetProfiles, macWidgetSigning, platformWidgetEntries, macWidgetGroup, kindPhrase, identityVariable } from './widgets.mjs';
+import { sandboxEntitlements } from './assets.mjs';
 import { shareId, shareTargetOn } from './extensions.mjs';
 import { appleLinkDomains, webAuthCallback } from '../../scripts/links.mjs';
 import { appClip } from '../../scripts/app.mjs';
@@ -205,16 +206,6 @@ export function macProfileIdentity(profile, current, { distribution = false, sto
       : `host/apple: the macOS profile "${profile.name}" is team ${profile.team}'s, and ${sha1} is not that team's Apple Development identity; name one with EXACT_IDENTITY=<sha1> (security find-identity -v -p codesigning)`);
   }
   return distribution ? profileIdentity(sha1, authorizing, { selector: variable }) : sha1;
-}
-
-/** The App Sandbox entitlements a sandboxed build signs the app with (LLP 1030.005 D2): the bake's
- * `reach.sandboxEntitlements`, each true. Any of `reach.sandboxRefusals` refuses the build, all named at once. */
-export function sandboxEntitlements(compat) {
-  const refusals = compat?.reach?.sandboxRefusals ?? [];
-  if (refusals.length) throw new Error(`grant-sandbox: the Mac App Store sandbox cannot take ${refusals.length === 1 ? 'this line' : 'these lines'} (LLP 1030.005 D2); a Developer ID build keeps them:\n  ${refusals.join('\n  ')}`);
-  const keys = compat?.reach?.sandboxEntitlements;
-  if (!keys) throw new Error('grant-sandbox: the bake reports no sandbox entitlements; rebuild with this checkout');
-  return Object.fromEntries(keys.map((key) => [key, true]));
 }
 
 /** The App Store profile a store build's share extension embeds (ITMS-90889: TestFlight asks one of every bundle): for
