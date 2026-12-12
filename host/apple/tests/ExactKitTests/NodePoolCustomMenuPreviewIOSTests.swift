@@ -869,7 +869,8 @@ extension NodePoolIOSTests {
             let pop10 = try XCTUnwrap(p.views[16])
             let preview10 = try XCTUnwrap(p.views[17])
             let ix = try XCTUnwrap(source.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
-            _ = try XCTUnwrap(p.menus.context.contextMenuInteraction(ix, configurationForMenuAtLocation: .zero))
+            let config = try XCTUnwrap(p.menus.context.contextMenuInteraction(ix, configurationForMenuAtLocation: .zero))
+            defer { withExtendedLifetime(config) {} }
             let owner = try XCTUnwrap(p.menus.context.open)
 
             let replace = wireBatch([collections([(20, 20)])] + destroy(Array(10...17))
@@ -893,7 +894,8 @@ extension NodePoolIOSTests {
                 p.menus.context.reset()
                 p.menus.context.sync()
                 let freshIx = try XCTUnwrap(source.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
-                _ = try XCTUnwrap(p.menus.context.contextMenuInteraction(freshIx, configurationForMenuAtLocation: .zero))
+                let freshConfig = try XCTUnwrap(p.menus.context.contextMenuInteraction(freshIx, configurationForMenuAtLocation: .zero))
+                defer { withExtendedLifetime(freshConfig) {} }
                 let freshOwner = try XCTUnwrap(p.menus.context.open)
                 let shown = try XCTUnwrap(p.menus.context.lift(freshOwner))
                 XCTAssertTrue(preview20.superview === shown.view)
