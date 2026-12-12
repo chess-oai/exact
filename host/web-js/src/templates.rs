@@ -335,6 +335,7 @@ impl Templates {
             templates: self,
             names: &[],
             enclosing: false,
+            relative: &[],
         };
         let mut parts = self.parts(source);
         // A static read compares names. A binder declared outside these
@@ -490,6 +491,54 @@ impl Templates {
         format!("\0{call}\0")
     }
 
+    /// Body `id`'s captured columns that every call passes as an integer at the same distance from an earlier
+    /// integer column, by that column and the distance: a component use's slots, rows and sites are numbered
+    /// together, so a shared body reads `base+d` and a call passes only the base (8,057 ButtonCore uses each passed
+    /// 16 slot numbers). One addition a read, no allocation.
+    /// Holds only while no later pass synthesizes new calls to a shared body; moving calls (module splitting) is fine.
+    fn relative(&self, id: usize) -> HashMap<usize, (usize, i64)> {
+        let calls: Vec<&Call> = self.calls.iter().filter(|c| c.id == id).collect();
+        let integer = |v: &Value| match v {
+            Value::Js(js)
+                if js.len() <= 15
+                    && (&**js == "0" || !js.starts_with('0'))
+                    && js.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                js.parse::<i64>().ok()
+            }
+            _ => None,
+        };
+        let columns: Vec<(usize, Vec<i64>)> = (self.bodies[id].captures())
+            .filter_map(|c| {
+                Some((
+                    c,
+                    calls
+                        .iter()
+                        .map(|call| integer(call.args.get(c)?))
+                        .collect::<Option<Vec<_>>>()?,
+                ))
+            })
+            .collect();
+        let mut relative = HashMap::new();
+        if calls.len() < 2 {
+            return relative;
+        }
+        for (k, (c, values)) in columns.iter().enumerate() {
+            let base = (columns[..k].iter())
+                .filter(|(b, _)| !relative.contains_key(b))
+                .find_map(|(b, base_values)| {
+                    let d = values[0] - base_values[0];
+                    (values.iter().zip(base_values))
+                        .all(|(v, b)| v - b == d)
+                        .then_some((*b, d))
+                });
+            if let Some(base) = base {
+                relative.insert(*c, base);
+            }
+        }
+        relative
+    }
+
     pub fn render(self, view: String, enclosing: bool, prefix: &str) -> (String, String) {
         if self.bodies.is_empty() && !view.contains('\0') {
             return (String::new(), view);
@@ -510,6 +559,7 @@ impl Templates {
             templates: &self,
             names: &all_names,
             enclosing: false,
+            relative: &[],
         };
         let mut names = vec![None; self.bodies.len()];
         for (i, t) in self.bodies.iter().enumerate().rev() {
@@ -551,10 +601,20 @@ impl Templates {
                 }
             }
         }
+        let relative: Vec<_> = (0..self.bodies.len())
+            .map(|i| {
+                if names[i].is_some() {
+                    self.relative(i)
+                } else {
+                    HashMap::new()
+                }
+            })
+            .collect();
         let render = Render {
             templates: &self,
             names: &names,
             enclosing,
+            relative: &relative,
         };
         let decl_depth = if enclosing {
             DepthBase::Enclosing(self.declaration_depth)
@@ -575,25 +635,46 @@ impl Templates {
                     params.push("$site".to_string());
                 }
                 let mut captures = HashMap::new();
-                let single = t.captures().take(2).count() == 1;
+                let relative = &relative[i];
+                let single = t
+                    .captures()
+                    .filter(|c| !relative.contains_key(c))
+                    .take(2)
+                    .count()
+                    == 1;
                 let env = format!("$c{}", self.declaration_depth);
+                let mut capture = |first: usize| {
+                    let next = captures.len();
+                    let index = *captures.entry(first).or_insert(next);
+                    if single {
+                        env.clone()
+                    } else {
+                        format!("{env}[{index}]")
+                    }
+                };
+                let operands: HashMap<usize, String> = t
+                    .captures()
+                    .filter(|c| !relative.contains_key(c))
+                    .map(|c| (c, capture(c)))
+                    .collect();
                 let values: Vec<_> = t
                     .columns
                     .iter()
-                    .map(|column| {
-                        if let Some(value) = &column.fixed {
-                            value.clone()
-                        } else {
-                            let next = captures.len();
-                            let index = captures.entry(column.first).or_insert(next);
-                            let operand = if single {
-                                env.clone()
-                            } else {
-                                format!("{env}[{index}]")
-                            };
-                            Value::Local(operand.into())
-                        }
-                    })
+                    .map(
+                        |column| match (&column.fixed, relative.get(&column.first)) {
+                            (Some(value), _) => value.clone(),
+                            (None, Some((base, d))) => {
+                                // `observe` gives columns equal at every call one capture.
+                                debug_assert_ne!(*d, 0);
+                                let sign = if *d < 0 { '-' } else { '+' };
+                                Value::Local(
+                                    format!("({}{sign}{})", operands[base], d.unsigned_abs())
+                                        .into(),
+                                )
+                            }
+                            (None, None) => Value::Local(operands[&column.first].clone().into()),
+                        },
+                    )
                     .collect();
                 if !captures.is_empty() {
                     params.push(env);
@@ -653,6 +734,8 @@ struct Render<'a> {
     templates: &'a Templates,
     names: &'a [Option<String>],
     enclosing: bool,
+    /// Each shared body's captures its body computes from another (`Templates::relative`).
+    relative: &'a [HashMap<usize, (usize, i64)>],
 }
 
 impl Render<'_> {
@@ -782,8 +865,10 @@ impl Render<'_> {
         if let Some(Some(name)) = self.names.get(call.id) {
             out.push_str(name);
             let mut inputs: Vec<_> = call.base.map(|n| base.plus(n).js()).into_iter().collect();
+            let relative = self.relative.get(call.id);
             let captures: Vec<_> = t
                 .captures()
+                .filter(|i| !relative.is_some_and(|r| r.contains_key(i)))
                 .map(|i| self.operand(call.args[i].resolve(args), depth))
                 .collect();
             match captures.as_slice() {

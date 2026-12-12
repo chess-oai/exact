@@ -49,6 +49,9 @@ pub(crate) mod svg_refs;
 #[path = "templates.rs"]
 mod templates;
 #[cfg(test)]
+#[path = "templates_tests.rs"]
+mod templates_tests;
+#[cfg(test)]
 pub(crate) use input::ALL as INPUT;
 #[cfg(test)]
 pub(crate) use navigation::ALL as NAVIGATION;
