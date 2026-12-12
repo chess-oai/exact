@@ -5,6 +5,34 @@ import XCTest
 @testable import ExactKit
 @testable import ExactNavigation
 
+extension NavigationBarIOSTests {
+    func testSegmentedTitleWithoutAHeadingUsesTheRouteName() throws {
+        let session = try fixture("segmented-route-name", module: false)
+        let p = session.presenter
+        let route = try XCTUnwrap(p.navigationHost.primaryNavigation?.topViewController as? RouteController)
+        let item = route.navigationItem
+        let control = try XCTUnwrap(item.titleView as? UISegmentedControl)
+        let header = try node(session, "header-home")
+        let heading = try node(session, "title-home")
+        let children = header.childNodes.map { Int($0.id) }
+        func name(_ title: String) {
+            p.apply(wireBatch([["op": "props", "id": route.node.id, "set": ["headTitle": title]]]))
+        }
+        name("Diary")
+        XCTAssertEqual(item.title, "Fixture", "an authored heading still wins")
+        p.apply(wireBatch([["op": "children", "id": header.id, "ids": children.filter { $0 != Int(heading.id) }]]))
+        XCTAssertEqual(item.title, "Diary")
+        XCTAssertEqual(item.backButtonTitle, "Diary")
+        name("Journal")
+        XCTAssertEqual(item.title, "Journal", "a change to the head alone updates the item")
+        XCTAssertTrue(item.titleView === control)
+        XCTAssertEqual(control.numberOfSegments, 2)
+        p.apply(wireBatch([["op": "props", "id": route.node.id, "clear": ["headTitle"]]]))
+        XCTAssertEqual(item.title, "")
+        XCTAssertNil(item.backButtonTitle)
+    }
+}
+
 extension NavigationBasicsIOSTests {
     func setCoveredBackHistoryTitle(_ session: ExactSession, route: RouteController) throws {
         let photo = try node(session, "photo-back")
@@ -205,7 +233,11 @@ extension NavigationBarIOSTests {
         XCTAssertNil(Agent(session: session).tap(["id": Int(try node(session, "detail").id)])["error"])
         until("Detail is pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
         p.press(try node(session, "open-plain").id)
-        until("Plain is pushed over Detail") { nav.viewControllers.count == 3 && nav.transitionCoordinator == nil }
+        // UIKit may clear its coordinator before the host finishes projecting
+        // the push. Refuse Back only once that earlier work has settled.
+        until("Plain is pushed over Detail and its projection settles") {
+            nav.viewControllers.count == 3 && nav.transitionCoordinator == nil && !navHost.pendingSync && !navHost.inTransition
+        }
         let home = try XCTUnwrap(nav.viewControllers.first as? RouteController)
         let detail = try XCTUnwrap(nav.viewControllers[1] as? RouteController)
         let plain = try XCTUnwrap(nav.topViewController as? RouteController)

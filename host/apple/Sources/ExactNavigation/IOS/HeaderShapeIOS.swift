@@ -439,6 +439,15 @@ struct HeaderShape: Equatable {
     let family: Int?
     let heading: NodeView?
     package let title: String
+
+    /// A tablist supplies its own title view. Without a heading, name the
+    /// navigation item from this route so UIKit needn't announce its class.
+    /// Keep the heading itself separate for back history (§9.8, #4145).
+    func itemTitle(in route: RouteController) -> String {
+        guard segments != nil, heading == nil, let head = route.node.props["headTitle"],
+              !head.unicodeScalars.allSatisfy(\.properties.isWhitespace) else { return title }
+        return head
+    }
     let level: Int
     let leading: [Item], trailing: [Item]
     /// The header's `input type="search"`, if it has one: the item's

@@ -820,7 +820,7 @@ extension NavigationHost {
                 let scroll = contentScrollView(of: c)
                 func makeBarSource(_ key: (HeaderShape.Item) -> String, bar: NavigationRules.Bar,
                                    shape: HeaderShape?, canGoBack: Bool, authoredBack: Bool) -> BarSource {
-                    BarSource(bar: bar, family: shape?.family, authored: shape?.authored.map(\.id) ?? [], placed: shape?.placed.map(\.id) ?? [], header: shape?.header.id, heading: shape?.heading?.id, title: shape?.title ?? "", level: shape?.level ?? 0, leading: shape?.leading.map(key) ?? [],
+                    BarSource(bar: bar, family: shape?.family, authored: shape?.authored.map(\.id) ?? [], placed: shape?.placed.map(\.id) ?? [], header: shape?.header.id, heading: shape?.heading?.id, title: shape?.itemTitle(in: c) ?? "", level: shape?.level ?? 0, leading: shape?.leading.map(key) ?? [],
                               trailing: shape?.trailing.map(key) ?? [], group: shape?.group?.source ?? "", canGoBack: canGoBack, pushed: c.pushed, authoredBack: authoredBack)
                 }
                 let usedPos = positionKey(at: activeIndex)
@@ -1050,7 +1050,7 @@ extension NavigationHost {
                         authored: rShape?.authored.map(\.id) ?? [],
                         placed: rShape?.placed.map(\.id) ?? [],
                         header: rShape?.header.id, heading: rShape?.heading?.id,
-                        title: rShape?.title ?? "", level: rShape?.level ?? 0,
+                        title: rShape?.itemTitle(in: r) ?? "", level: rShape?.level ?? 0,
                         leading: rShape?.leading.map(\.source) ?? [],
                         trailing: rShape?.trailing.map(\.source) ?? [],
                         group: rShape?.group?.source ?? "",
@@ -1245,7 +1245,7 @@ extension NavigationHost {
             #endif
             return stillCurrent()
         }
-        item.title = shape?.title
+        item.title = shape?.itemTitle(in: c)
         guard stillCurrent() else { return false }
         #if EXACT_INSPECT
         c.shownHeader = shape?.header
