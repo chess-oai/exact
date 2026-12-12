@@ -763,6 +763,11 @@ final class NavigationBootIOSTests: XCTestCase {
             XCTAssertNotNil(nav.primaryOwner)
             XCTAssertTrue(nav.bootOwnerNotifications.isEmpty)
             session.destroy()
+            // Put the foreground back for the next case and later tests: `AppBackground` keeps the edge posted here
+            if name == UIScene.didEnterBackgroundNotification {
+                NotificationCenter.default.post(name: UIScene.willEnterForegroundNotification, object: window?.windowScene)
+                AppBackground.invalidate()
+            }
         }
     }
 
