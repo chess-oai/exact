@@ -539,7 +539,7 @@ export async function largestText(s, screen, { baseline = null, manifest, record
     }
     const parents = new Map((tree.nodes ?? []).flatMap((n) => (n.children ?? []).map((c) => [c, n.id])));
     const inRow = (id) => { for (let at = parents.get(id); at != null; at = parents.get(at)) if (nodes.get(at)?.type === 'List') return true; return false; };
-    return { screen, ...(shots.length ? { shots } : {}), size: [obs.viewport.w, obs.viewport.h], rootFontSize: web ? LARGEST_PX : android ? (await body() ?? ANDROID_LARGEST_PX) : await body(), lines: [...found.values()].map((f) => line({ ...f, hint: largeRemedy(f, { inRow: inRow(f.id) || (f.of != null && inRow(f.of)) }) }, nodes)), ms: Date.now() - started };
+    return { screen, ...(shots.length ? { shots } : {}), size: [obs.viewport.w, obs.viewport.h], rootFontSize: web ? LARGEST_PX : android ? (await body() ?? ANDROID_LARGEST_PX) : await body(), lines: [...found.values()].map((f) => line({ ...f, hint: largeRemedy(f, { viewportWidth: obs.viewport.w, inRow: inRow(f.id) || (f.of != null && inRow(f.of)) }) }, nodes)), ms: Date.now() - started };
   } catch (e) { return { screen, error: e.message }; }
   finally { if (android && before != null && before !== ANDROID_LARGEST_PX) await s.prefer({ 'root-font-size': before }).then(() => s.clock('settle')).catch(() => {}); restore(); forget(); }
 }

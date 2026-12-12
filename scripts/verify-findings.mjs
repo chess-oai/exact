@@ -345,10 +345,14 @@ const WRAP = 'wrap the row: flex-wrap="wrap" with a flex-basis in rem on its ite
  * remedy). A grouped list's standard cell already hyphenates as its label does. Elsewhere a UILabel wraps at words and breaks
  * between syllables only a word longer than its line (iOS 27), so `hyphens="auto"` is the remedy for a text of one word;
  * on a heading or sentence it hyphenates words a UILabel keeps whole, which round 26's graders named a tell. */
-export function largeRemedy(f, { inRow = false } = {}) {
+export function largeRemedy(f, { inRow = false, viewportWidth } = {}) {
   const wide = (f.detail?.need ?? f.detail?.cut ?? [0])[0] > 0;
   if (f.kind === 'clipped' && inRow && !f.detail?.edge) {
     return `${wide ? 'give the text more of the row (no px width beside it) and ' : ''}let the row grow taller with its text, as a cell does at this size (no px height on the row or what it holds; no \`line-clamp\`, which cuts what a cell shows whole)`;
+  }
+  // More room alone cannot fix a line wider than the screen. The observation does not say where the line can break.
+  if (f.kind === 'clipped' && wide && f.detail.need && viewportWidth && f.box[2] + f.detail.need[0] > viewportWidth) {
+    return 'let the text wrap. If one word is wider than the line, set `overflow-wrap="break-word"` on the text';
   }
   const oneWord = typeof f.text === 'string' && f.text.trim() !== '' && !/\s/.test(f.text.trim());
   if (f.kind === 'clipped') return f.detail?.edge ? 'let the page scroll there (a scroll with flex=1 min-height=0)'

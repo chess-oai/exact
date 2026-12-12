@@ -917,6 +917,8 @@ test('the largest text size: its findings once each with the screens they were o
   const wrap = 'wrap the row: flex-wrap="wrap" with a flex-basis in rem on its items (docs/recipes/responsive-columns.md)';
   assert.equal(lines[0], `  squeezed Text "Party size"#4 [16,300 0×120]: its box is squeezed to no width, so none of its text shows; let it keep its words (no min-width: 0 or px width beside it), or ${wrap}`);
   assert.match(lines[1], /: its text is 40 pt wider than its box, and spills; give it room \(no px width on its box\), or wrap the row: .*; not `hyphens="auto"`, which breaks words a UILabel wraps whole$/);
+  assert.doesNotMatch(largeRemedy(found[1], { viewportWidth: 140 }), /overflow-wrap/);
+  assert.match(largeRemedy(found[1], { viewportWidth: 139 }), /overflow-wrap="break-word"/);
   assert.match(largeRemedy({ ...found[1], text: 'Flashcards' }), /; a word longer than any line breaks between syllables with `hyphens="auto"`, as a UILabel breaks it$/);
   assert.equal(lines[2], `  overflow rsvp-maybe [220,300 240×64]: runs 58 pt past the 402-wide viewport's side, and nothing scrolls it; ${wrap}`);
   for (const l of lines) assert.doesNotMatch(l, /shrink|smaller|font-size/, 'a remedy never asks for a smaller text');

@@ -228,7 +228,7 @@ describe('Android largestText and verify report', () => {
                 y: 20,
                 w: 380,
                 h: 40,
-                text: 'Very large title',
+                text: 'Widget app group: group.dev.example.pocketlab',
                 fg: [29, 27, 32, 1],
                 bg: [254, 247, 255],
                 size: rootFont,
@@ -250,6 +250,8 @@ describe('Android largestText and verify report', () => {
     expect(large.lines).toHaveLength(1);
     expect(large.lines[0]).toContain('clipped');
     expect(large.lines[0]).toContain('42 dp wider');
+    expect(large.lines[0]).toContain('overflow-wrap="break-word"');
+    expect(large.lines[0]).not.toContain('flex-wrap');
     // Baseline root-font-size restored in finally without touching device settings.
     expect(rootFont).toBe(16);
     expect(preferCalls.some((f) => f['root-font-size'] === 32)).toBe(true);
