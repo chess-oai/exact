@@ -19,6 +19,9 @@ final class HeightDragHold {
     private var lastDisplacement = 0.0
     /// The newest shown height and its input time; the release velocity is
     /// the engine's, over the heights shown at their input times (LLP 1057.001 §3).
+    /// The height is the target's laid-out box, never its bounds: a bottom-pinned
+    /// target reaches into the home-indicator margin (LLP 1123 D13), and that reach
+    /// is no height the app authored or snaps by.
     private var shown: Double
     private var time: Double
     private var queued = false
@@ -84,7 +87,7 @@ final class HeightDragHold {
         let batch = session.runtime.heightDragUpdate(primary.token, height: height, now: session.now(), at: timeline.at(time))
         session.apply(batch)
         guard batch.error == nil, live, eligible, let target else { return false }
-        shown = Double(target.bounds.height); self.time = time
+        shown = Double(target.laidOutBox.height); self.time = time
         lastDisplacement = downward
         return true
     }
@@ -98,7 +101,7 @@ final class HeightDragHold {
         // height shown may still have changed since (a constraint authored).
         let lifted = Gesture.liftSamples(moved: downward != lastDisplacement, dt: time - self.time)
         let updated = !cancel && (lifted ? move(downward: downward, time: time) : live && eligible)
-        if updated, !lifted, let target { shown = Double(target.bounds.height) }
+        if updated, !lifted, let target { shown = Double(target.laidOutBox.height) }
         guard let session else { ended = true; return }
         if updated, live, eligible {
             session.apply(session.runtime.heightDragRelease(primary.token, height: shown, now: session.now(), at: timeline.at(self.time)))

@@ -108,7 +108,10 @@ final class HeightDragTests: XCTestCase {
         XCTAssertEqual(port.contentOffset.y, firstOffset, accuracy: 1)
         let release = try slots()
         XCTAssertEqual(release["releases"], 1)
+        // The release reports the laid-out height, not the bounds that reach into a home
+        // indicator's margin (34 pt more on an iPhone with one).
         XCTAssertEqual(release["released"], 480)
+        XCTAssertEqual(try XCTUnwrap(release["released"]), Double(sheet.laidOutBox.height), accuracy: 0.5)
         XCTAssertEqual(try XCTUnwrap(release["speed"]), 0, accuracy: 0.01)
         try drag(up: 90, velocity: 800, hold: 0)
         waitFor("UIKit coasts beyond the second drag") { port.contentOffset.y > firstOffset + 90 }
