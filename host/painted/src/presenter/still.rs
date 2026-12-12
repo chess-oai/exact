@@ -2,8 +2,7 @@
 //! changed since the last paint and only scrollers moved, a host whose
 //! backend keeps rows may move the kept drawing instead of painting again
 //! (as a browser's compositor scrolls without the main thread). The paint it
-//! owes follows soon after: boxes, hits and picture visibility are those of
-//! the last paint until then.
+//! owes follows soon after. A touch before then refreshes the hit boxes.
 use super::*;
 
 /// Everything but scroll offsets that a paint reads, as far as a scroll
@@ -138,6 +137,7 @@ impl<D: DataSource> Presenter<D> {
     /// The host moved the last paint instead of painting: nothing is owed
     /// until something else changes or the host paints anyway.
     pub(crate) fn moved_without_paint(&mut self) {
+        self.reader.shifted_boxes = Some(self.boxes_serial);
         self.dirty = false;
         self.picture_dirty = false;
     }

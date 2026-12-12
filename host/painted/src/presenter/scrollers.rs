@@ -117,6 +117,9 @@ pub(super) struct Reader {
     /// (dropped, or stopped at an end): the reader draws it as sent until
     /// a stream acknowledges it.
     missed: bool,
+    /// The reader moved the drawing while these hit boxes stayed in place.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) shifted_boxes: Option<u64>,
     /// Single-call hit cache shared across `reader_under` and `reader_module`.
     scoped_hit: Option<Option<ViewId>>,
 }
@@ -1010,6 +1013,9 @@ impl<D: DataSource> Presenter<D> {
         scale: f32,
         kind: PointerKind,
     ) -> Vec<i32> {
+        if self.reader.shifted_boxes == Some(self.boxes_serial) && !self.picture_coming() {
+            let _ = self.frame_for(crate::paint::FrameTarget::Geometry);
+        }
         self.scroll_end_release_all();
         let hit = self.hit(x / scale, y / scale);
         self.reader.scoped_hit = Some(hit);

@@ -670,7 +670,7 @@ fn a_sideways_strip_in_a_feed_moves_without_a_paint() {
 /// in device pixels).
 #[test]
 fn a_sideways_strip_out_of_view_opens_its_group_once_it_shows() {
-    use crate::presenter::{PainterChoice, Presenter};
+    use crate::presenter::{PainterChoice, PointerKind, Presenter};
 
     let source = r##"component App
   view
@@ -697,7 +697,8 @@ fn a_sideways_strip_out_of_view_opens_its_group_once_it_shows() {
     .unwrap();
     assert!(error.is_none(), "{error:?}");
     let paint = |p: &mut Presenter<()>| {
-        p.frame();
+        let frame = p.display_frame().unwrap();
+        assert!(p.display_complete(&frame));
         FINISHED.with(|f| f.borrow_mut().take()).unwrap();
         scroll::Painted::capture(p).expect("painted snapshot")
     };
@@ -714,9 +715,10 @@ fn a_sideways_strip_out_of_view_opens_its_group_once_it_shows() {
         "the feed moves with the strip in its row"
     );
 
-    // The strip now shows at 200 to 360 points down. Its first move is the
-    // app's: a reader's drag needs the hit boxes of a paint that shows it.
-    assert!(p.scroll_to(strip, (40., 0.)).is_some());
+    // The strip now spans y = 200..360 points. Touch it before the feed repaints.
+    let under = p.reader_under_and_module(200., 500., 2., PointerKind::Touch);
+    assert_eq!(under[3], strip as i32, "the touch starts on the strip");
+    assert!(p.reader_scrolled(strip, (40., 0.), 0).is_some());
     assert!(
         painted.shift(&mut p, None, 2., false).is_none(),
         "the strip's first move paints"
