@@ -422,10 +422,8 @@ final class InlineEdgesTests: XCTestCase {
         }
     }
 
-    /// Chromium 159 (#437): a run that starts with a space keeps its open-tag start room on the
-    /// previous line only when it fits there; when it does not fit, it moves onto the next line
-    /// before the first non-space character (shifting line origin, greedy breaks, min-content,
-    /// and inline box background painting).
+    /// As in Chromium 159 (#437), opening padding before a space stays on the
+    /// prior line if it fits there. Otherwise it moves with the next word.
     func testASpaceLedStartRoomMovesToTheNextLineWhenItDoesNotFit() throws {
         let menlo = TextEngine(resolve: { _ in nil })
         menlo.catalog = [10: [RegisteredFace(family: "Menlo", generic: nil, weight: 400, italic: false,
@@ -446,8 +444,7 @@ final class InlineEdgesTests: XCTestCase {
             }
         }
 
-        // `aaaa<span style="padding-left:30px"> bbbb cc</span>` in 10px Menlo:
-        // at 62px the 30px fits on line 1 so `bbbb` starts at x=0; at 50px it moves to line 2 so `bbbb` starts at x=30.
+        // The 30 px padding fits at 62 px and moves to the next line at 50 px.
         var paddedSpan = mrun(" bbbb cc", start: 30)
         paddedSpan.background = [255, 240, 180, 255]; paddedSpan.backgroundBox = 9; paddedSpan.backgroundBefore = 30
         let firstCase = mspec([mrun("aaaa"), paddedSpan])
@@ -461,18 +458,20 @@ final class InlineEdgesTests: XCTestCase {
         let fill = try XCTUnwrap(TextLinePaint.backgrounds(at50.lines[1], at: CGPoint(x: at50.origin(1, align: 0, width: 50), y: 0)).first)
         XCTAssertEqual(fill.rect.minX, 0, accuracy: 0.25, "line 2's background covers the 30px start padding moved with it")
 
-        // `<span style="padding:0 12px 0 4px">a studies</span><span style="padding:0 4px 0 30px"> lines of</span><span style="padding-left:4px"> we</span>` at 62px:
-        // greedy breaks as `a / studies / lines / of we` with 30px before `lines`.
+        // Start and end padding change where each line wraps.
         let studies = mspec([mrun("a studies", start: 4, end: 12), mrun(" lines of", start: 30, end: 4), mrun(" we", start: 4, end: 0)])
         let greedy = menlo.paragraph(studies, width: 62)
         XCTAssertEqual(lineStrings(greedy, studies), ["a ", "studies ", "lines ", "of we"])
         XCTAssertEqual(greedy.origin(2, align: 0, width: 62), 30, accuracy: 0.05, "30px moves before lines")
 
-        // `breakBeforeRoom`: `"aa bb"` (30.1px) fits in 50px once the 30px space-led room moves to line 2.
+        // Check the padding break on the first line and after the cursor advances.
         let pair = mspec([mrun("aa bb"), mrun(" cc dd", start: 30)])
         let pairAt50 = menlo.paragraph(pair, width: 50)
         XCTAssertEqual(lineStrings(pairAt50, pair), ["aa bb ", "cc ", "dd"])
         XCTAssertEqual(pairAt50.origin(1, align: 0, width: 50), 30, accuracy: 0.05)
+
+        let later = mspec([mrun("abcdefgh aa bb"), mrun(" cc dd", start: 30)])
+        XCTAssertEqual(lineStrings(menlo.paragraph(later, width: 50), later), ["abcdefgh ", "aa bb ", "cc ", "dd"])
 
         // Min-content includes the space-led start room with the word after the space, not with the word before it.
         let shortLead = mspec([mrun("a"), mrun(" bbbb", start: 30)])

@@ -128,7 +128,7 @@ extension TextEngine {
     /// goes to the next line as Chrome puts it. Core Text's own break counted
     /// the room on this line.
     package static func breakBeforeRoom(_ typesetter: CTTypesetter, source: NSAttributedString, start: Int, count: Int,
-                                        room: Double, boundaries: [Int], hard: Int, insets: LineInsets = LineInsets()) -> Int {
+                                        room: Double, boundaries: ArraySlice<Int>, hard: Int, insets: LineInsets = LineInsets()) -> Int {
         guard source.length > 0, let b = boundaries.first(where: { $0 > start + count }), b <= hard else { return count }
         let snapped = LineBreakPlan.snapRoom(room)
         let leaves = breakRoom(endingAt: b, in: source)

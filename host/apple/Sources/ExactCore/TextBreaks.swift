@@ -167,7 +167,7 @@ package struct LineBreakPlan {
             count = TextEngine.fitSoftHyphen(start: start, count: suggest(room), room: room, boundaries: boundaries, source: source,
                                              typesetter: typesetter, length: length, retry: suggest)
         }
-        let adjusted = TextEngine.breakBeforeRoom(typesetter, source: source, start: start, count: count, room: room, boundaries: boundaries,
+        let adjusted = TextEngine.breakBeforeRoom(typesetter, source: source, start: start, count: count, room: room, boundaries: boundaries[boundaryIndex...],
                                                   hard: hardIndex < hardEnds.count ? hardEnds[hardIndex] : length, insets: insets)
         return TextEngine.fitCloneEnd(typesetter, source: source, text: text, start: start, count: adjusted, room: room,
                                       offerWidth: offerWidth, breakWord: breakWord, length: length, insets: insets, retry: suggest)
