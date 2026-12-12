@@ -107,6 +107,18 @@ test('a box a fresh build places elsewhere is named once, by its outermost node,
   expect(frameDifferences(before, moved).map((l) => l.split(' is at')[0])).toEqual(['info-list']);
 });
 
+test('a fold can move the document head without moving any content', () => {
+  const capture = (y, title = 'Sections', row = 82) => placed({ nodes: [
+    { id: 1, parent: null, type: 'View', props: {} },
+    { id: 2, parent: 1, type: 'Head', props: { headTitle: title } },
+    { id: 3, parent: 1, type: 'View', props: { testId: 'results' } },
+  ] }, reply({ 1: [0, 0, 547, 635], 2: [0, y, 0, 0], 3: [0, row, 547, 553] }, allIn([1, 2, 3])));
+  const folded = capture(24);
+  expect(frameDifferences(folded, capture(82))).toEqual([]);
+  expect(treeDifference(folded.nodes, capture(82, 'Results').nodes)).not.toBeNull();
+  expect(frameDifferences(folded, capture(82, 'Sections', 84)).map(line => line.split(' is at')[0])).toEqual(['results']);
+});
+
 test('a rebuild that shows another tree is told apart from one that shows the same', () => {
   const empty = reply({}, {});
   const tree = (editing) => ({ nodes: [

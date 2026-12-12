@@ -346,7 +346,10 @@ export function frameDifferences(before, after) {
   const { drawnShift, drawnSizeShift } = spacerDisplacements(before, after, spacers);
   const scale = after.scale;
   for (const [key, was] of before.boxes) {
-    if (driven.has(key)) continue;
+    // The document head supplies metadata and has no visible position (LLP 1048.003 D1)
+    if (was.node.type === 'Head' || driven.has(key)) {
+      continue;
+    }
     const now = after.boxes.get(key);
     const badSpacerSize = spacerSizeError(before, key, was, 'after the steps')
       ?? spacerSizeError(after, key, now, 'when built fresh');
