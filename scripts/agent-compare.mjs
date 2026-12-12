@@ -38,7 +38,7 @@ export function flatten({ width, height, data }) {
  *  the cell's 3×3 neighbourhood (`lo`, `hi`), against which the other image's cell is matched. */
 export function grid(png, w, h) {
   const flat = flatten(png), img = png.width === w && png.height === h ? flat : shrink(flat, w, h);
-  const n = w * h, rgb = new Float32Array(n * 3), lo = new Float32Array(n * 3), hi = new Float32Array(n * 3);
+  const n = w * h, rgb = new Uint8Array(n * 3), lo = new Uint8Array(n * 3), hi = new Uint8Array(n * 3);
   for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) rgb[i * 3 + c] = img.data[i * 4 + c];
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
     let l = 255, g = 0;
