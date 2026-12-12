@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EXE, within } from './paths.mjs';
 import { basename, dirname, extname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
-import { existsSync, lstatSync, mkdirSync, statSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readSync, statSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { beside } from '../host/web/beside.mjs';
 const under = (root, file) => {
@@ -95,7 +95,15 @@ const inputIdentity = info => info && [info.dev, info.ino, info.mode, info.size,
 
 // A reader can distinguish executable inputs. Readability is tested by opening the file.
 const buildMode = mode => mode & 0o170111;
-const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+function sha256(path, size = 0) {
+  const hash = createHash('sha256'), chunk = 256 * 1024;
+  if (size <= chunk) return hash.update(readFileSync(path)).digest('hex');
+  const block = Buffer.allocUnsafe(chunk), fd = openSync(path, 'r');
+  try {
+    for (let n; (n = readSync(fd, block, 0, chunk, null));) hash.update(block.subarray(0, n));
+    return hash.digest('hex');
+  } finally { closeSync(fd); }
+}
 function fileSnapshot(path, info, capture) {
   const snapshot = {identity:inputIdentity(info)};
   if (capture && info.isFile()) {
@@ -448,7 +456,7 @@ export function inputHashes(app, env) {
     of(path, info) {
       const was = known[path];
       const now = was && was[0] === info.mtimeMs && was[1] === info.size && was[3] === info.ctimeMs && was[4] === info.ino && was[5] === info.dev
-        ? was : [info.mtimeMs, info.size, createHash('sha256').update(readFileSync(path)).digest('hex'), info.ctimeMs, info.ino, info.dev];
+        ? was : [info.mtimeMs, info.size, sha256(path, info.size), info.ctimeMs, info.ino, info.dev];
       if (now !== was) grew = true;
       used[path] = now;
       return now[2];
@@ -905,11 +913,26 @@ export function unitDepInfo(message, workspace, metadata) {
     }
     return existsSync(picked.candidate) && names(readFileSync(picked.candidate, 'utf8'), picked.candidate) ? picked.candidate : false;
   };
-  const matchProduct = (product, candidate, selected, bytes, matches) => {
+  const matchProduct = (product, candidate, selected, file, matches) => {
     if (!existsSync(product)) return;
     const stat = statSync(product, { bigint: true });
-    if (stat.size !== selected.size || !readFileSync(product).equals(bytes)) return;
-    matches.push({ candidate, linked: stat.ino !== 0n && stat.ino === selected.ino && stat.dev === selected.dev, sameMtime: stat.mtimeNs === selected.mtimeNs });
+    if (stat.size !== selected.size) return;
+    const linked = stat.ino !== 0n && stat.ino === selected.ino && stat.dev === selected.dev;
+    if (!linked) {
+      // Apple archives can be hundreds of MiB. Compare copies one block at a time.
+      const a = Buffer.allocUnsafe(Math.min(Number(stat.size), 256 * 1024)), b = Buffer.allocUnsafe(a.length);
+      const left = openSync(file, 'r');
+      let right;
+      try {
+        right = openSync(product, 'r');
+        for (let at = 0; at < stat.size;) {
+          const n = Math.min(readSync(left, a, 0, a.length, at), readSync(right, b, 0, b.length, at));
+          if (!n || !a.subarray(0, n).equals(b.subarray(0, n))) return;
+          at += n;
+        }
+      } finally { closeSync(left); if (right !== undefined) closeSync(right); }
+    }
+    matches.push({ candidate, linked, sameMtime: stat.mtimeNs === selected.mtimeNs });
   };
   // The sibling dep-info of an uplifted artifact is a Cargo summary. Match
   // the product back to rustc's unit, where the dep-info includes env-dep rows.
@@ -920,7 +943,7 @@ export function unitDepInfo(message, workspace, metadata) {
     const folder = dirname(intermediate(file));
     const profile = message.target.kind?.includes('example') ? dirname(folder) : folder;
     const executable = custom || file === message.executable;
-    const bytes = readFileSync(file), selected = statSync(file, { bigint: true });
+    const selected = statSync(file, { bigint: true });
     const extension = executable ? (file.endsWith('.exe') ? '.exe' : '') : extname(file);
     const stem = executable ? message.target.name.replaceAll('-', '_') : basename(file, extension);
     if (pkg) {
@@ -932,7 +955,7 @@ export function unitDepInfo(message, workspace, metadata) {
           const out = resolve(directory, hash, 'out');
           if (!existsSync(out)) continue;
           for (const name of [`${stem}${extension}`, `${stem}-${hash}${extension}`]) {
-            matchProduct(resolve(out, name), resolve(out, depName(name, executable)), selected, bytes, matches);
+            matchProduct(resolve(out, name), resolve(out, depName(name, executable)), selected, file, matches);
           }
         }
         const found = resolveMatch(matches, message.target.name);
@@ -946,7 +969,7 @@ export function unitDepInfo(message, workspace, metadata) {
       const matches = [];
       for (const name of readdirSync(legacy)) {
         if (name !== `${stem}${extension}` && !(name.startsWith(`${stem}-`) && name.endsWith(extension) && /^[a-f0-9]+$/.test(name.slice(stem.length + 1, extension ? -extension.length : undefined)))) continue;
-        matchProduct(resolve(legacy, name), resolve(legacy, depName(name, executable)), selected, bytes, matches);
+        matchProduct(resolve(legacy, name), resolve(legacy, depName(name, executable)), selected, file, matches);
       }
       const found = resolveMatch(matches, message.target.name);
       if (found) return found;

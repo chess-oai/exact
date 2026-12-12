@@ -927,11 +927,12 @@ test('rebuilt receipt inputs refresh their digest after an equal-size equal-mtim
     return build;
   };
   try {
-    writeFileSync(source, 'fn main() { println!("one"); }\n'); utimesSync(source, old, old);
+    const prefix = ' '.repeat(1024 * 1024);
+    writeFileSync(source, prefix + 'fn main() { println!("one"); }\n'); utimesSync(source, old, old);
     const original = receipt();
     assert.deepEqual(pendingBuildInputs(original), []);
     assert.deepEqual(receipt(), original, 'an unchanged input retains its identity');
-    writeFileSync(source, 'fn main() { println!("two"); }\n'); utimesSync(source, old, old);
+    writeFileSync(source, prefix + 'fn main() { println!("two"); }\n'); utimesSync(source, old, old);
     assert.deepEqual(pendingBuildInputs(original), ['main.rs']);
     const rebuilt = receipt();
     assert.notEqual(rebuilt.binary.inputs[0].sha256, original.binary.inputs[0].sha256);
