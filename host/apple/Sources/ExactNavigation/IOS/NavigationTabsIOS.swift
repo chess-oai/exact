@@ -738,15 +738,16 @@ extension NavigationHost {
             // the same way, as a hand-built bar takes a custom image.
             let image = face.base.flatMap { FaceSymbol.image($0, points: FaceSymbol.tabBarPoints(traits)) }
                 ?? face.raster.flatMap { raster($0) }.flatMap { TabFace.rasterImage($0, points: FaceSymbol.tabBarPoints(traits), original: face.rasterOriginal) }
-            // UIKit's own tab bar draws the `.fill` variant selected or not.
-            let glyph = face.base.flatMap(TabFace.filled) ?? image
+            // The symbol as written while unselected, its `.fill` variant while selected, as UIKit's own bars draw them.
+            let glyph = image ?? face.base.flatMap(TabFace.filled)
             // A raster may name the picture its tab draws while selected, which UIKit
             // cross-fades to as the person selects, drags or hovers; without one, the glyph.
             // A base picture that did not load leaves no selected one either: an item with
             // nothing to cross-fade from draws its name instead.
             let selected = glyph.flatMap { fallback in
                 face.selectedRaster.flatMap { raster($0) }
-                    .flatMap { TabFace.rasterImage($0, points: FaceSymbol.tabBarPoints(traits), original: face.rasterOriginal) } ?? fallback
+                    .flatMap { TabFace.rasterImage($0, points: FaceSymbol.tabBarPoints(traits), original: face.rasterOriginal) }
+                    ?? face.base.flatMap(TabFace.filled) ?? fallback
             }
             // Title both the item (refreshed in place on standalone `UITabBar`s without offscreen anchor churn)
             // and the controller (so More's bar shows a plain tab's title when More pushes it). An image-only

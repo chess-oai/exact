@@ -112,6 +112,20 @@ final class TabFaceItemsIOSTests: XCTestCase {
         XCTAssertNotEqual(items[1].image?.renderingMode, .alwaysOriginal, "a symbol still takes the bar's tint")
     }
 
+    /// A symbol tab draws its symbol as written while unselected and the symbol's `.fill` variant while
+    /// selected, as UIKit's own bars do: drawing `.fill` in both states made every tab look selected.
+    func testASymbolTabIsItsOutlineUnselectedAndFilledSelected() throws {
+        guard #available(iOS 26.1, *) else { throw XCTSkip("UITab.selectedImage requires iOS 26.1") }
+        let session = try fixture()
+        let item = try items(session)[1]
+        let points = FaceSymbol.tabBarPoints(item.image?.traitCollection ?? UITraitCollection.current)
+        let outline = try XCTUnwrap(FaceSymbol.image("person.crop.circle", points: points)?.pngData())
+        let filled = try XCTUnwrap(TabFace.filled("person.crop.circle")?.pngData())
+        let tab = try XCTUnwrap(session.presenter.navigationHost.tabController?.tabs[1])
+        XCTAssertEqual(tab.image?.pngData(), outline, "the symbol as written while unselected")
+        XCTAssertEqual(tab.selectedImage?.pngData(), filled, "its .fill variant while selected")
+    }
+
     /// A raster that names `selected-image` gives the item two pictures: the outline
     /// unselected and the filled one while the tab is selected, so UIKit's bar can
     /// cross-fade between them as a person selects, drags or hovers.
