@@ -225,10 +225,10 @@ globalThis.exact.pageNative = async (present, { changed, ready, generation, agen
   const decoder = new TextDecoder();
   return {
     drain,
-    // A request body (base64 JSON, as the kernel sends it) to the reply's JSON.
-    async later(body) {
+    // The kernel sends base64. The JS runtime already has the request's JSON.
+    async later(body, format) {
       if (typeof module.later !== 'function') throw new Error('the module artifact exports no later(request)');
-      const request = JSON.parse(decoder.decode(Uint8Array.from(atob(body ?? ''), (c) => c.charCodeAt(0))));
+      const request = JSON.parse(format === 'json' ? body : decoder.decode(Uint8Array.from(atob(body ?? ''), (c) => c.charCodeAt(0))));
       return JSON.stringify((await module.later(request)) ?? null);
     },
   };
