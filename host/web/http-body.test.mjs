@@ -851,11 +851,15 @@ test('an upload goes by XMLHttpRequest: its bytes sent are messages, its reply t
   try {
     const tick = () => new Promise((r) => setTimeout(r, 5)), decode = (o) => new TextDecoder().decode(o.body);
     const host = (sent, controller = new AbortController()) => ({ grantSet: normalized('net.fetch https://example.test'), controllers: new Set(), controller, message: (m) => sent.push([m.event, m.data]) });
-    const op = { method: 'POST', url: 'https://example.test/upload', headers: [['content-type', 'image/png']], body: btoa('12345678'), stream: true, upload: true, maxResponseBytes: 64 };
-    const sent = [], done = request(op, host(sent));
+    const op = { method: 'POST', url: 'https://example.test/upload', headers: [['content-type', 'image/png']], body: btoa('\x89PNG\r\n\x1a\n'), stream: true, upload: true, maxResponseBytes: 64 };
+    const sent = [], context = host(sent);
+    // Cache-only uploads fail before constructing an XHR or announcing the send.
+    const cached = await request({ ...op, cache: 'only-if-cached' }, context);
+    assert.deepEqual([cached.kind, made.length, sent, context.controllers.size], [1, 0, [], 0]);
+    const done = request(op, context);
     await tick();
     const xhr = made[0];
-    assert.deepEqual([xhr.method, xhr.url, xhr.headers, [...xhr.body]], ['POST', op.url, [['content-type', 'image/png']], [...'12345678'].map((c) => c.charCodeAt(0))]);
+    assert.deepEqual([xhr.method, xhr.url, xhr.headers, [...xhr.body]], ['POST', op.url, [['content-type', 'image/png']], [137, 80, 78, 71, 13, 10, 26, 10]]);
     xhr.upload.onprogress({ lengthComputable: true, loaded: 4, total: 8 });
     xhr.upload.onprogress({ lengthComputable: true, loaded: 8, total: 8 });
     xhr.answer(201, '{"id":"a1"}');
@@ -932,20 +936,6 @@ test('a render upload keeps HTTP error replies and enforces its byte ceiling, ab
     globalThis.fetch = saved.fetch;
     if (saved.render) Object.defineProperty(globalThis, '__exactRender', saved.render); else delete globalThis.__exactRender;
   }
-});
-
-test('a cache-only upload fails without constructing an XMLHttpRequest or telling sending', async () => {
-  const saved = globalThis.XMLHttpRequest, messages = [], controllers = new Set();
-  let made = 0;
-  globalThis.XMLHttpRequest = class { constructor() { made++; throw new Error('upload contacted the network'); } };
-  try {
-    const outcome = await request({ method: 'POST', url: 'https://example.test/upload', headers: [], body: btoa('bytes'), stream: true, upload: true, cache: 'only-if-cached' },
-      { grantSet: normalized('net.fetch https://example.test'), controllers, message: m => messages.push(m) });
-    assert.equal(outcome.kind, 1);
-    assert.equal(made, 0);
-    assert.deepEqual(messages, []);
-    assert.equal(controllers.size, 0);
-  } finally { globalThis.XMLHttpRequest = saved; }
 });
 
 test('wasm batch stream idle timeouts end as kind 10 and invalid deadlines refuse as kind 2', async () => {

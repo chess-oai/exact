@@ -646,6 +646,13 @@ import { bundledAsset, admitsNetwork, admittingGrant, admitsFetchHop, isSelfGran
 import { answeredFetch, captureSyncRequest, countFault, countStreamFailureByPrefix, countStreamFault, decodeBase64, faultMessage, immutableHeaders, matchFault, matchHold, matchStreamFault, nextFetchSeq, recordFetch, takeFault } from './faults.js';
 import { reachRefusal, redirectFor, UNATTRIBUTED } from './address-space.js';
 
+// Uint8Array.from on a string collects an array of characters before mapping them.
+function requestBytes(body) {
+  const raw = atob(body), bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
 // Network and page-module requests share admission and the byte ceiling.
 // Called after the enclosing batch, so even an immediate refusal cannot re-enter it.
 export async function request(op, { grantSet, loadPageNative, moduleLoader, localAssetURL, controllers, controller = new AbortController(), active = () => true, message = () => {}, bodyFile, bodyTarget, protocol }) {
@@ -660,7 +667,7 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
   if (deadlineWhy) return failed(2, deadlineWhy);
   let keepaliveBytes = bytes;
   if (op.keepalive && body && !keepaliveBytes) {
-    try { keepaliveBytes = Uint8Array.from(atob(body), c => c.charCodeAt(0)); }
+    try { keepaliveBytes = requestBytes(body); }
     catch (error) { return failed(4, `invalid request body: ${error}`); }
   }
   const keepaliveWhy = keepaliveRefusal(keepaliveBytes ? { ...op, bodyBytes: keepaliveBytes } : op, url);
@@ -726,7 +733,7 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
     return readSocket(url, op.maxResponseBytes ?? 1024 * 1024, message, controller, protocol && { ...protocol, admit: () => active() && admitsNetwork(scopedGrantSet(grantSet, op.scope), url, 'websocket') }, op.idleTimeoutMs, op.protocols);
   }
   let decodedBody = keepaliveBytes ?? undefined;
-  try { if (body && !decodedBody) decodedBody = Uint8Array.from(atob(body), c => c.charCodeAt(0)); }
+  try { if (body && !decodedBody) decodedBody = requestBytes(body); }
   catch (error) { return failed(4, `invalid request body: ${error}`); }
   // @ref LLP 1103 — scripted HTTP stream fixture (`answer stream`): checked after
   // grants, reach, and request limits, before any file I/O or live network call.
