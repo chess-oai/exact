@@ -34,12 +34,9 @@ internal object ImageMetadata {
         var at = 2
         var scanning = false
         while (at < bytes.size) {
-            if (scanning && bytes.u8(at) != 255) {
-                at++
-                continue
-            }
+            while (scanning && at < bytes.size && bytes.u8(at) != 255) at++
             val start = at
-            require(bytes.u8(at++) == 255)
+            require(at < bytes.size && bytes.u8(at++) == 255)
             while (at < bytes.size && bytes.u8(at) == 255) at++
             require(at < bytes.size)
             val marker = bytes.u8(at++)
@@ -260,20 +257,20 @@ internal object ImageMetadata {
 
     fun write(encoded: ByteArray, type: String, segments: List<ByteArray>): ByteArray {
         if (type != "image/jpeg") return encoded
-        val existing = segments(encoded)
-        // Adding header bytes can invalidate a multi-picture JPEG's offsets, including an HDR gain map's.
-        require(existing.none { it.marker == 0xe2 && it.payload.starts(mpf) })
+        val external = segments(encoded).filter { s ->
+            // Adding header bytes can invalidate a multi-picture JPEG's offsets, including an HDR gain map's.
+            require(s.marker != 0xe2 || !s.payload.starts(mpf))
+            (s.marker == 0xed && s.payload.starts(photoshop)) ||
+                (s.marker == 0xe1 && (s.payload.starts(xmp) || s.payload.starts(extended)))
+        }
+        if (external.isEmpty() && segments.isEmpty()) return encoded
         val out = ByteArrayOutputStream()
         out.write(encoded, 0, 2)
         segments.forEach { out.write(it) }
         var at = 2
-        for (s in existing) {
-            val external = (s.marker == 0xed && s.payload.starts(photoshop)) ||
-                (s.marker == 0xe1 && (s.payload.starts(xmp) || s.payload.starts(extended)))
-            if (external) {
-                out.write(encoded, at, s.start - at)
-                at = s.end
-            }
+        for (s in external) {
+            out.write(encoded, at, s.start - at)
+            at = s.end
         }
         out.write(encoded, at, encoded.size - at)
         return out.toByteArray()
