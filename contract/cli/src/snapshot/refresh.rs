@@ -3,7 +3,7 @@ use super::{compile_entries, Entry};
 use crate::{BakeError, DataSource, Manifest};
 use exact_plan::{builder::PlanBuilder, Plan, TypeKind, TypesId, Value};
 use exact_runner::{Answer, DataError, Store};
-use std::{collections::BTreeMap, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
 /// Compile the entries once, for declarations, validation and the bundle receipt.
 pub fn entries(app: &Path) -> Result<BTreeMap<String, Entry>, String> {
@@ -171,11 +171,17 @@ fn mismatch(plan: &Plan, ty: TypesId, value: &Value, at: &str) -> Option<String>
 }
 
 /// The combined data contract for tooling such as TypeScript declarations.
-/// This copy is not the app's shipped render plan.
-pub fn source_plan<T: std::borrow::Borrow<Plan>>(
+/// Only widget refreshes can add sources to the compiled app plan.
+pub fn source_plan<'a, T: std::borrow::Borrow<Plan>>(
     entries: &BTreeMap<String, T>,
-    plan: &Plan,
-) -> Result<Plan, String> {
+    plan: &'a Plan,
+) -> Result<Cow<'a, Plan>, String> {
+    if entries
+        .values()
+        .all(|e| e.borrow().snapshot_refresh.is_none())
+    {
+        return Ok(Cow::Borrowed(plan));
+    }
     let mut builder = PlanBuilder::from_plan(plan.clone());
     // Each name's signature, and the widget that declared it when no app source did.
     let mut signatures = BTreeMap::new();
@@ -213,6 +219,7 @@ pub fn source_plan<T: std::borrow::Borrow<Plan>>(
     }
     builder
         .finish()
+        .map(Cow::Owned)
         .map_err(|e| format!("invalid entry source contract: {e}"))
 }
 

@@ -21,7 +21,7 @@ pub(crate) use refused::Refused;
 use crate::resolve::{resolve_with, Origin};
 use crate::CompileError;
 use contract_lower::motion;
-use contract_syntax::scope::{rescope, Elsewhere, Kind, Scope};
+use contract_syntax::scope::{collect, rescope, Elsewhere, Kind, Scope};
 use contract_syntax::{File, NameSpans, Span, UseDecl, UseName};
 use std::{
     collections::{HashMap, HashSet},
@@ -1125,33 +1125,29 @@ impl Loader<'_> {
     /// first, then depth-first `use` order) has it in that namespace, else
     /// `{name}__{file stem}`, numbered until unique. One file's two
     /// declarations of a name keep it, so the passes that refuse that refuse it.
-    fn unique_names(&self) -> Vec<HashMap<(Kind, String), String>> {
-        let mut taken: HashSet<(Kind, String)> = self
-            .data_sources()
-            .into_iter()
-            .map(|name| (Kind::Call, name))
-            .collect();
-        // Each file's local bindings: another file's `fn` or shape of one of
-        // these names is renamed, or the binding's calls would reach it. A
-        // members block's are its listing file's (LLP 1091.002 D4).
+    fn unique_names(&mut self) -> Vec<HashMap<(Kind, String), String>> {
+        let mut taken = HashSet::new();
+        let mut bound_by: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut in_blocks_by: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut called = Vec::with_capacity(self.units.len());
         let listed = self.listed_by();
-        let (bound, in_blocks) = self.bindings_by_file();
-        // Collision checks need only the files that bind this spelling.
-        let by_name = |files: &[HashSet<String>]| {
-            let mut by: HashMap<String, Vec<usize>> = HashMap::new();
-            for (file, names) in files.iter().enumerate() {
-                for name in names {
-                    by.entry(name.clone()).or_default().push(file);
+        for index in 0..self.units.len() {
+            let names = collect(&mut self.units[index].file);
+            // Reserve data calls before implicit module declarations take their names.
+            for name in names.sources {
+                if !self.names_module(index, &name) {
+                    taken.insert((Kind::Call, name));
                 }
             }
-            by
-        };
-        let (bound_by, in_blocks_by) = (by_name(&bound), by_name(&in_blocks));
-        let called: Vec<HashSet<String>> = self
-            .units
-            .iter()
-            .map(|unit| contract_syntax::scope::calls(&mut unit.file.clone()))
-            .collect();
+            // Collision checks need only the files that bind this spelling.
+            for name in names.bound {
+                bound_by.entry(name).or_default().push(index);
+            }
+            for name in names.members {
+                in_blocks_by.entry(name).or_default().push(index);
+            }
+            called.push(names.called);
+        }
         self.units
             .iter()
             .enumerate()

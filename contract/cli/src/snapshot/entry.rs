@@ -6,7 +6,7 @@ use crate::{
     modules::same,
     CompileError, Manifest,
 };
-use contract_syntax::{Attr, Binding, Expr, File, Node, ShapeDecl, Span, TypeExpr};
+use contract_syntax::{scope, Attr, Binding, Expr, File, Node, ShapeDecl, Span, TypeExpr};
 use exact_plan::Plan;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -642,7 +642,7 @@ pub(super) fn compile_file(
     }
     let functions = std::mem::take(&mut file.fns);
     loop {
-        let calls = contract_syntax::scope::calls(&mut file);
+        let calls = scope::collect(&mut file).called;
         let before = file.fns.len();
         for f in &functions {
             if calls.contains(&f.name) && !file.fns.iter().any(|used| used.name == f.name) {
@@ -655,8 +655,9 @@ pub(super) fn compile_file(
     }
     let shapes = std::mem::take(&mut file.shapes);
     loop {
-        let mut used = contract_syntax::scope::type_names(&mut file);
-        used.extend(contract_syntax::scope::calls(&mut file));
+        let names = scope::collect(&mut file);
+        let mut used = names.typed;
+        used.extend(names.called);
         used.insert(widget.props.to_string());
         let before = file.shapes.len();
         for s in &shapes {
@@ -668,7 +669,7 @@ pub(super) fn compile_file(
             break;
         }
     }
-    if contract_syntax::scope::calls(&mut file).contains("path") {
+    if scope::collect(&mut file).called.contains("path") {
         if routes.as_ref().is_some_and(|r| r.slot == slot_name) {
             return Err(vec![refusal("snapshot-props-name", format!("rename the `{slot_name}` router; the snapshot reader reserves that binding for entry data"), routes.as_ref().unwrap().span)]);
         }

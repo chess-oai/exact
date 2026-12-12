@@ -425,6 +425,10 @@ impl SourceMap {
             Vec::<Vec<u8>>::new(),
             std::collections::HashMap::<(Span, &str, bool), usize>::new(),
         );
+        // Component copies often have identical bindings. Keep a range into
+        // the output per declaration, since the call chain is already written.
+        let mut bindings =
+            std::collections::HashMap::<Span, (usize, std::ops::Range<usize>)>::new();
         let mut written_cache = std::collections::HashMap::<(Span, String), Vec<u8>>::new();
         for (i, node) in self.sites.nodes.iter().enumerate() {
             if i != 0 {
@@ -491,10 +495,16 @@ impl SourceMap {
             if let Some(reason) = node.button.as_ref().and_then(|b| b.bare_reason.as_deref()) {
                 out.extend_from_slice(b",\"bare_reason\":");
                 quote(&mut out, reason);
-                out.extend_from_slice(b",\"bindings\":[");
-            } else {
-                out.extend_from_slice(b",\"bindings\":[");
             }
+            out.extend_from_slice(b",\"bindings\":[");
+            if let Some((prev, range)) = bindings.get(&node.span) {
+                let other = &self.sites.nodes[*prev];
+                if node.rows == other.rows && node.looks == other.looks {
+                    out.extend_from_within(range.clone());
+                    continue;
+                }
+            }
+            let start = out.len();
             // Each row once (theme2's 02:46 and 03:18 rulings): its base
             // value's origin and place where a base row writes it (none
             // for a row only a state part writes, a press row among them),
@@ -558,6 +568,7 @@ impl SourceMap {
                 out.push(b'}');
             }
             out.extend_from_slice(b"]}");
+            bindings.insert(node.span, (i, start..out.len()));
         }
         // Each source as compiled (LLP 1122 D5): a reader checks a file it
         // joins against its digest, and fails closed on one that moved.
@@ -645,7 +656,7 @@ component Button
         let (plan, map) =
             crate::compile_path_source_all(std::path::Path::new("app.contract"), src, true)
                 .expect("compile");
-        let map = map.expect("source map");
+        let mut map = map.expect("source map");
         let bytes = plan.encode();
         let json_text = map.json(&bytes);
         let parsed: Value = serde_json::from_str(&json_text).expect("valid JSON");
@@ -659,6 +670,27 @@ component Button
             );
             assert_eq!(entry["sha256"].as_str(), Some(sha));
         }
+        // Copies share the bindings but keep the location of each call.
+        let buttons: Vec<_> = map
+            .sites
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.button.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        let [a, b, c] = buttons[..] else {
+            panic!("expected three buttons")
+        };
+        let nodes = &parsed["nodes"];
+        assert_ne!(nodes[a]["chain"], nodes[b]["chain"]);
+        assert_eq!(nodes[a]["bindings"], nodes[b]["bindings"]);
+        assert!(!nodes[c]["bindings"].as_array().unwrap().is_empty());
+        // A shared declaration span alone cannot establish identical origins.
+        map.sites.nodes[c].rows.clear();
+        let changed: Value = serde_json::from_str(&map.json(&bytes)).unwrap();
+        assert_eq!(changed["nodes"][b], nodes[b]);
+        assert_eq!(changed["nodes"][c]["bindings"], serde_json::json!([]));
         // Repeated slot-filled calls produce deduplicated walk_steps and valid walks.
         let walks = parsed["walks"].as_array().expect("slot-filled walks");
         assert!(!walks.is_empty());

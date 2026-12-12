@@ -252,31 +252,6 @@ impl Loader<'_> {
         listed
     }
 
-    /// Each file's local bindings outside its members block, and those in
-    /// its block, which join the listing file's once pasted in. Neither counts
-    /// the names `prepare_members` copied across from the component's other
-    /// files: each is bound where it is declared.
-    pub(super) fn bindings_by_file(&self) -> (Vec<HashSet<String>>, Vec<HashSet<String>>) {
-        let unshared = |c: &mut contract_syntax::Component| {
-            c.members.props.clear();
-            c.members.outer.clear();
-        };
-        let mut own = Vec::new();
-        let mut blocks = Vec::new();
-        for unit in &self.units {
-            let mut file = unit.file.clone();
-            let mut block = File {
-                members: file.members.take(),
-                ..File::default()
-            };
-            file.components.iter_mut().for_each(unshared);
-            block.members.iter_mut().for_each(unshared);
-            own.push(contract_syntax::scope::bindings(&mut file));
-            blocks.push(contract_syntax::scope::bindings(&mut block));
-        }
-        (own, blocks)
-    }
-
     /// Splice every members block, scoped, into its component at its line
     /// (D4): last line first, so each line's place among the component's own
     /// members holds. Then decide the refusals the parser left to the whole

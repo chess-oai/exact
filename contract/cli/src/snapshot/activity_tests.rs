@@ -120,7 +120,8 @@ fn one_activity_plan_has_all_placements_and_no_refresh() {
     );
     check_refreshes(&entries, &mut ()).unwrap();
     let app = crate::compile(&src).unwrap();
-    assert_eq!(source_plan(&entries, &app).unwrap().encode(), app.encode());
+    let declared: &exact_plan::Plan = &source_plan(&entries, &app).unwrap();
+    assert!(std::ptr::eq(declared, &app));
 }
 
 #[test]

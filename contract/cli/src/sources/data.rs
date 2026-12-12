@@ -15,20 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 impl Loader<'_> {
-    /// Reserve data calls before implicit module declarations take their names.
-    pub(super) fn data_sources(&self) -> BTreeSet<String> {
-        self.units
-            .iter()
-            .enumerate()
-            .flat_map(|(index, unit)| {
-                contract_syntax::scope::sources(&mut unit.file.clone())
-                    .into_iter()
-                    .filter(move |name| !self.names_module(index, name))
-            })
-            .collect()
-    }
-
-    fn names_module(&self, index: usize, name: &str) -> bool {
+    pub(super) fn names_module(&self, index: usize, name: &str) -> bool {
         let unit = &self.units[index];
         unit.file.modules.iter().any(|m| m.name == name)
             || unit

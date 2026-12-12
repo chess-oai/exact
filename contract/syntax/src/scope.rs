@@ -189,44 +189,26 @@ pub fn rescope(file: &mut File, scope: &Scope) -> Result<(), SyntaxError> {
     walk(file, scope, None)
 }
 
-/// Every name `file` binds locally: component members, parameters, and
-/// `for`, `match`, arrow and `let` binders. The loader renames another
-/// file's `fn` or shape of one of these names, so the type checker, which
-/// calls a `fn` before a binding, never reaches past the binding to it.
-pub fn bindings(file: &mut File) -> std::collections::HashSet<String> {
-    let mut seen = Seen::default();
-    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
-    seen.bound
-}
-
-/// Every name `file` calls as `name(…)`.
-pub fn calls(file: &mut File) -> std::collections::HashSet<String> {
-    let mut seen = Seen::default();
-    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
-    seen.called
-}
-
-/// Every source named by a resource, send, command, placeholder or route.
-pub fn sources(file: &mut File) -> std::collections::HashSet<String> {
-    let mut seen = Seen::default();
-    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
-    seen.sources
-}
-
-/// Every named type referenced by annotations in `file`.
-pub fn type_names(file: &mut File) -> std::collections::HashSet<String> {
-    let mut seen = Seen::default();
-    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
-    seen.typed
-}
-
-/// What a collecting walk records.
+/// The names a file uses, collected together without rewriting the file.
 #[derive(Default)]
-struct Seen {
-    bound: std::collections::HashSet<String>,
-    called: std::collections::HashSet<String>,
-    typed: std::collections::HashSet<String>,
-    sources: std::collections::HashSet<String>,
+pub struct Seen {
+    /// Local bindings outside the members block.
+    pub bound: HashSet<String>,
+    /// Bindings in the members block belong to its listing file (LLP 1091.002 D4).
+    pub members: HashSet<String>,
+    /// Names called as `name(…)`.
+    pub called: HashSet<String>,
+    /// Named types in annotations.
+    pub typed: HashSet<String>,
+    /// Sources named by resources, sends, commands, placeholders and routes.
+    pub sources: HashSet<String>,
+}
+
+/// Collect the names before resolving imports, in one walk of the file.
+pub fn collect(file: &mut File) -> Seen {
+    let mut seen = Seen::default();
+    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
+    seen
 }
 
 fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), SyntaxError> {
@@ -378,7 +360,11 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
     // A members block's name is the component's that lists it, not a
     // declaration of this file's.
     if let Some(block) = members {
+        let own = r.seen.as_deref_mut().map(|s| std::mem::take(&mut s.bound));
         r.component(block, false)?;
+        if let (Some(s), Some(own)) = (r.seen, own) {
+            s.members = std::mem::replace(&mut s.bound, own);
+        }
     }
     Ok(())
 }
@@ -437,7 +423,10 @@ impl Rewriter<'_> {
         // by those after it; the members the component's other files
         // declare (LLP 1091.002 D5); then the rest.
         let mark = self.locals.len();
-        self.bind_callable(members.props.iter().cloned());
+        // Count shared names only where they are declared.
+        if self.seen.is_none() {
+            self.bind_callable(members.props.iter().cloned());
+        }
         self.bind_callable(props.iter().chain(injects.iter()).map(|p| p.name.clone()));
         self.params(props)?;
         self.params(injects)?;
@@ -445,8 +434,10 @@ impl Rewriter<'_> {
             self.expr(&mut b.expr)?;
             self.bind([b.name.clone()]);
         }
-        for (name, callable) in &members.outer {
-            self.bind_as([name.clone()], *callable);
+        if self.seen.is_none() {
+            for (name, callable) in &members.outer {
+                self.bind_as([name.clone()], *callable);
+            }
         }
         self.bind(
             derives
@@ -549,15 +540,16 @@ impl Rewriter<'_> {
     }
 
     fn bind_as(&mut self, names: impl IntoIterator<Item = String>, callable: bool) -> usize {
+        if let Some(seen) = self.seen.as_deref_mut() {
+            seen.bound.extend(names);
+            return 0;
+        }
         let mark = self.locals.len();
         self.locals.extend(names);
         for name in &self.locals[mark..] {
             *self.bound.entry(name.clone()).or_default() += 1;
         }
         self.callable.resize(self.locals.len(), callable);
-        if let Some(seen) = self.seen.as_deref_mut() {
-            seen.bound.extend(self.locals[mark..].iter().cloned());
-        }
         mark
     }
 
@@ -1040,6 +1032,7 @@ impl Rewriter<'_> {
             Expr::Call(name, args, span) => {
                 if let Some(seen) = self.seen.as_deref_mut() {
                     seen.called.insert(name.clone());
+                    return self.exprs(args);
                 }
                 // As the type checker reads a call: this file's `fn` or
                 // shape first, then a binding, then the roster.
