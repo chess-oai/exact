@@ -55,6 +55,7 @@
      accent, so an outline or a grey button takes red ink. */
   #exact-root button[data-button-style] {
     --exact-said-height: initial; --exact-said-max-height: initial; --exact-said-width: initial;
+    --exact-said-max-width: initial;
     --exact-said-padding-block: initial; --exact-said-padding-inline: initial;
     --exact-button-width: var(--exact-said-width);
     --exact-button-block-inset: var(--exact-said-height);
@@ -84,6 +85,7 @@
   #exact-root button[data-button-style]:is([data-exact-said~="height"], [data-exact-height]) { --exact-said-height: ; }
   #exact-root button[data-button-style]:is([data-exact-said~="max-height"], [data-exact-max-height]) { --exact-said-max-height: ; }
   #exact-root button[data-button-style]:is([data-exact-said~="width"], [data-exact-width]) { --exact-said-width: ; }
+  #exact-root button[data-button-style]:is([data-exact-said~="max-width"], [data-exact-max-width]) { --exact-said-max-width: anywhere; }
   #exact-root button[data-button-style]:is([data-exact-said~="padding-block"], [data-exact-padding-top], [data-exact-padding-bottom]) { --exact-said-padding-block: ; }
   #exact-root button[data-button-style]:is([data-exact-said~="padding-inline"], [data-exact-padding-left], [data-exact-padding-right]) { --exact-said-padding-inline: ; }
   #exact-root button[data-button-style]:is(:is(:is([navigationPresentation="modal"], [navigationPresentation="popover"]) > header, :is([navigationPresentation="modal"], [navigationPresentation="popover"]) > :where([data-exact-list-item]) > header, :is([navigationPresentation="modal"], [navigationPresentation="popover"]) > :first-child:where(:not([data-exact-list-item])) > header:first-child, :is([navigationPresentation="modal"], [navigationPresentation="popover"]) > :where([data-exact-list-item]:first-child) > :first-child > header:first-child, :is([navigationPresentation="modal"], [navigationPresentation="popover"]) > :first-child:where(:not([data-exact-list-item])) > :where([data-exact-list-item]):first-child > header, :is([navigationPresentation="modal"], [navigationPresentation="popover"]) > :where([data-exact-list-item]:first-child) > :first-child > :where([data-exact-list-item]):first-child > header):where(:not([data-exact-site], [data-exact-said~="appearance"])) button[aria-label]:not(:is(h1, h2, h3, h4, h5, h6, [role="heading"]) ~ :where(button[aria-label]):has(> img[data-symbol-source="symbol:close"])):not(:has(> :not(img[data-symbol-source], [data-exact-text]:empty)))) { --exact-button-width: initial; }

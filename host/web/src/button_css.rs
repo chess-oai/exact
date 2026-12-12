@@ -9,10 +9,11 @@ pub fn is_native_button(node_type: exact_kernel::NodeType, props: &exact_kernel:
 /// `--exact-said-<word>`).
 pub fn button_size_words(written: exact_kernel::StyleMask) -> impl Iterator<Item = &'static str> {
     use exact_kernel::StyleId::{
-        Height, MaxHeight, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop, Width,
+        Height, MaxHeight, MaxWidth, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop, Width,
     };
     [
         ("width", &[Width][..]),
+        ("max-width", &[MaxWidth][..]),
         ("height", &[Height][..]),
         ("max-height", &[MaxHeight][..]),
         ("padding-inline", &[PaddingLeft, PaddingRight][..]),

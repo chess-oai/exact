@@ -251,7 +251,8 @@ pub(crate) fn populate(
         if native_button {
             media_face_rows(&patch, &cleared_ids, &mut css);
             for word in button_size_words(written) {
-                let _ = write!(css, "--exact-said-{word}: ;");
+                let value = if word == "max-width" { "anywhere" } else { " " };
+                let _ = write!(css, "--exact-said-{word}:{value};");
             }
         }
         parts.media.push((m.to_css(), css));

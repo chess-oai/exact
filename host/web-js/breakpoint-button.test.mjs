@@ -214,6 +214,47 @@ engineTest.chromium('breakpoint direction, gap, alignment and wrap reach a nativ
   });
 });
 
+engineTest.chromium('a native button wraps a long word within its maximum width', async () => {
+  await serveCompiled(`component App
+  state cap = 255
+  view
+    column align-items="flex-start" width=255 font-size=53
+      button testId="literal" max-width="100%"
+        text "Uninterrupted"
+      button testId="bound" max-width=cap
+        image "symbol:star"
+        text "Uninterrupted"
+      button testId="media"
+        @media (min-width: 900px)
+          max-width="100%"
+        text "Uninterrupted"
+`, [], async page => {
+    for (const width of [600, 1000, 600]) {
+      await page.setViewportSize({ width, height: 700 });
+      for (const id of ['literal', 'bound', 'media']) {
+        const result = await page.getByTestId(id).evaluate(button => {
+          const bounds = button.getBoundingClientRect(), style = getComputedStyle(button);
+          const left = bounds.left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth);
+          const right = bounds.right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
+          const range = document.createRange();
+          range.selectNodeContents(button.querySelector('[data-exact-text]'));
+          const marks = [...range.getClientRects()];
+          return {
+            lines: new Set(marks.map(mark => mark.top)).size,
+            inside: marks.every(mark => mark.left >= left - 1 && mark.right <= right + 1),
+          };
+        });
+        if (id !== 'media' || width >= 900) {
+          expect(result.lines, `${id} at ${width}px`).toBeGreaterThan(1);
+          expect(result.inside, `${id} at ${width}px`).toBe(true);
+        } else {
+          expect(result.lines, `${id} at ${width}px`).toBe(1);
+        }
+      }
+    }
+  });
+});
+
 engineTest.chromium('breakpoint transition drives custom press release timing without leaking to descendants', async () => {
   await serveCompiled(`component App
   action go

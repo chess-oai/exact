@@ -210,9 +210,9 @@
      LLP 1069.011.001 D3).
      Every style has 8 px corners (a `capsule` corner style still rounds
      fully) and weight 500; neutral.css supplies its size and padding. The title column
-     keeps its min-content floor, so a narrow row overflows rather than
-     cutting "End session" to "E… s…"; only a title the author keeps to one
-     line (`white-space`, which writes --exact-button-title-min: 0px)
+     keeps its min-content floor. An authored maximum width makes that floor
+     count breaks inside a long word (CSS Text 3 §5.4). Only a title
+     the author keeps to one line (`white-space`, which writes --exact-button-title-min: 0px)
      truncates. `overflow: clip` clips without making the box a scroll
      container, whose automatic minimum size would be 0. */
   #exact-root button[data-button-style] { appearance: auto; box-sizing: border-box; cursor: default; white-space: normal; text-align: center; letter-spacing: inherit; word-spacing: normal; text-transform: none; text-shadow: none; font-variant: normal; font-size: var(--exact-control-font-size, inherit); font-weight: 500; --exact-said-font-weight: ; border-radius: var(--exact-control-radius, calc(8px * var(--exact-curve-reach))); corner-shape: var(--exact-control-curve, var(--exact-curve)); align-items: center; justify-content: var(--exact-button-align, center); gap: 0; row-gap: 0 !important; column-gap: 0 !important; grid-template-areas: "title" "subtitle"; grid-template-columns: minmax(var(--exact-button-title-min, min-content), auto); overflow: clip; -webkit-user-select: none; user-select: none;
@@ -229,7 +229,7 @@
   /* A title clips only to truncate: ink that overhangs its box (a Nastaliq stroke before the line's start, a tall
      face's ascender) is drawn, as UIKit draws a label's, except on a title clamped to lines (`hidden`, which ignores
      the margin), where it would show the next line. */
-  #exact-root button[data-button-style] > [data-exact-text] { grid-area: title; min-width: 0; overflow: var(--exact-button-title-overflow, clip); overflow-clip-margin: .5em; text-overflow: ellipsis; white-space: inherit; display: var(--exact-button-title-display, block) !important; -webkit-box-orient: vertical; -webkit-line-clamp: var(--exact-button-clamp, none); }
+  #exact-root button[data-button-style] > [data-exact-text] { grid-area: title; min-width: 0; overflow: var(--exact-button-title-overflow, clip); overflow-clip-margin: .5em; text-overflow: ellipsis; white-space: inherit; overflow-wrap: var(--exact-said-max-width, inherit); display: var(--exact-button-title-display, block) !important; -webkit-box-orient: vertical; -webkit-line-clamp: var(--exact-button-clamp, none); }
   /* Empty face text takes no grid track (LLP 1011 §3; LLP 1115.000). */
   #exact-root button[data-button-style] > [data-exact-text]:empty { display: none !important; }
   #exact-root button[data-button-style] > [data-exact-text] ~ [data-exact-text] { grid-area: subtitle; font-size: .8em; color: color-mix(in srgb, currentColor 70%, transparent); }

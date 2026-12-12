@@ -401,6 +401,7 @@ impl Em<'_> {
             StyleId::BackgroundImage if b.written => Some("data-exact-background-image"),
             StyleId::Display if parts.tag != "option" => Some("data-exact-hidden"),
             StyleId::Width if b.written && (button || image) => Some("data-exact-width"),
+            StyleId::MaxWidth if b.written && button => Some("data-exact-max-width"),
             StyleId::Height if b.written && (button || image || select) => {
                 Some("data-exact-height")
             }
