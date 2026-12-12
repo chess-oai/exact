@@ -33,6 +33,7 @@ package final class TextArea: NSTextView {
     /// A selection the app sets is going in (`NodeView.showSelection`): it
     /// is no press's, whatever `pressing` says.
     var settingScriptSelection = false
+    var backwardRange: NSRange?
     /// The app set the selection during the press (a select on focus): the
     /// press's end keeps it where the app put it.
     var scriptedDuringPress = false
@@ -1142,9 +1143,11 @@ extension NodeView {
         presenter?.collections.pinsChanged()
         publishMarkupSelection(force: true)
     }
-    /// A person's selection beside a hidden link destination (LLP 1045 D5).
     package func textView(_ textView: NSTextView, willChangeSelectionFromCharacterRange old: NSRange, toCharacterRange new: NSRange) -> NSRange {
-        guard let f = textView as? TextArea, let editor = f.markup, let storage = f.textStorage else { return new }
+        guard let f = textView as? TextArea else { return new }
+        if let range = f.backwardRange { return range }
+        // A person's selection beside a hidden link destination (LLP 1045 D5).
+        guard let editor = f.markup, let storage = f.textStorage else { return new }
         let edited = f.markupLength != storage.length
         f.markupLength = storage.length
         guard !edited, !editor.applying, !editor.styling, !f.changingText, !f.placingCaret, !f.hasMarkedText(),
