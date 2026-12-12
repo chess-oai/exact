@@ -132,7 +132,7 @@ mod tests {
         let passive = r#"[{"name":"mention","prefix":"@","role":"none"}]"#;
         let passive_faces = r#"[{"source":"@a","label":"Alice","icon":"","title":"Member"}]"#;
         assert_eq!(
-            with_atoms("hi @a ok", passive, passive_faces),
+            with_atoms("hi @a ok", passive, passive_faces, false),
             r#"[["hi ",1,0,0,""],["Alice",1,0,72,"",0,["mention","none","","Member","","@a",3,5,"","","",""]],[" ok",1,0,0,""]]"#
         );
     }
