@@ -282,6 +282,14 @@ impl<D: DataSource> Presenter<D> {
         Some((sheet, self.sheet_top_now(sheet)))
     }
 
+    /// Whether a contact at `y` on the top sheet is on its drag handle, which moves the sheet both ways whatever
+    /// content lies under it (a route that ignores the safe area reaches the sheet's top).
+    pub(in crate::presenter) fn on_sheet_handle(&self, y: f32) -> bool {
+        self.grab_sheet().is_some_and(|(sheet, top)| {
+            sheet.handle > 0.0 && y < top + sheet.top_inset + sheet.handle
+        })
+    }
+
     /// Which finger directions move the sheet rather than its nested list:
     /// upward below the tallest detent, downward at a non-refreshing list's start.
     pub(in crate::presenter) fn sheet_drag_directions(&self, chain: &[Scroller]) -> (bool, bool) {
@@ -375,7 +383,7 @@ impl<D: DataSource> Presenter<D> {
             return false;
         };
         let modal = sheet.modal;
-        let handle = sheet.handle > 0.0 && y < top + sheet.top_inset + sheet.handle;
+        let handle = self.on_sheet_handle(y);
         let (left, width) = self.sheet_span();
         let contact = Contact {
             owner: self.pointer_kind,

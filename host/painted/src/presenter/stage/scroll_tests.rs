@@ -413,3 +413,38 @@ fn directional_vertical_touch_action_in_sheet_claims_only_its_forbidden_directio
     assert!(p.stage_follows_finger());
     p.pointer_cancel(t + 40.).unwrap();
 }
+
+/// A route that ignores the safe area lays its list under the handle. The reader is told the drag is the sheet's
+/// there, as `stage_down` takes it, with one height and with several.
+#[test]
+fn a_drag_from_the_handle_is_the_sheets_over_a_list_under_it() {
+    use crate::presenter::scrollers::{UNDER_NESTED_SHEET, UNDER_SHEET};
+    for detent in ["300", "300 large"] {
+        let source = LIST.replace("50% large", detent).replace(
+            "navigationPresentation",
+            "-exact-safe-area-ignore=\"container\" navigationPresentation",
+        );
+        let mut p = phone_source(&source);
+        tap(&mut p, "open");
+        after(&mut p, 1000.);
+        let rows = id(&p, "rows");
+        let (_, sheet) = p.top_sheet().unwrap();
+        let y = sheet.1 + SHEET_HANDLE / 2.;
+        assert!(rect(&mut p, "rows").1 < y, "the list lies under the handle");
+        let word = p.reader_under(200., y, 1.)[0];
+        assert_ne!(word & UNDER_SHEET, 0, "{detent}: the sheet claims the drag");
+        assert_eq!(word & UNDER_NESTED_SHEET, 0, "{detent}: no list shares it");
+        // Scrolled, the list still gives the handle up.
+        p.reader_wheel(rows, 0., 100.).unwrap();
+        p.frame();
+        assert_ne!(p.reader_under(200., y, 1.)[0] & UNDER_SHEET, 0);
+        let t = p.host().now();
+        p.pointer_down(200., y, t).unwrap();
+        p.pointer_move(200., y + 30., t + 20.).unwrap();
+        assert!(p.stage_follows_finger(), "{detent}");
+        p.pointer_move(200., y + 260., t + 40.).unwrap();
+        p.pointer_up(200., y + 290., t + 50.).unwrap();
+        after(&mut p, 1000.);
+        assert!(p.top_sheet().is_none(), "{detent}: pulled down, it closes");
+    }
+}

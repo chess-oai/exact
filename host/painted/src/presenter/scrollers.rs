@@ -422,12 +422,17 @@ impl<D: DataSource> Presenter<D> {
                     chain
                         .retain(|s| s.id != PAGE && route.is_some_and(|r| self.is_inside(s.id, r)));
                     if !claims.contains(PanSet::Y) {
-                        let raw = self.sheet_drag_directions(&chain);
+                        let handle = self.on_sheet_handle(y);
+                        let raw = if handle {
+                            (true, true)
+                        } else {
+                            self.sheet_drag_directions(&chain)
+                        };
                         sheet_directions = (
                             raw.0 && !claims.contains(PanSet::DOWN),
                             raw.1 && !claims.contains(PanSet::UP),
                         );
-                        if chain.iter().any(|s| s.axes.1 && s.max.1 > 0.) {
+                        if !handle && chain.iter().any(|s| s.axes.1 && s.max.1 > 0.) {
                             nested_sheet = self.nested_sheet_bounds();
                         }
                     }
