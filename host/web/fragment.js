@@ -33,11 +33,8 @@ function route(root, visit) {
   for (const el of root?.querySelectorAll("[navigationKey]") ?? []) {
     if (el.hasAttribute("navigationBack") || el.hasAttribute("data-exiting")) continue;
     const v = visitOf(el);
-    if (v != null) {
-      if (String(v) === want) return el;
-    } else if (!fallback && el.getAttribute("navigationKey") === want) {
-      fallback = el;
-    }
+    if (v != null && String(v) === want) return el;
+    if (v == null && !fallback && el.getAttribute("navigationKey") === want) fallback = el;
   }
   return fallback ?? (root?.querySelector("[navigationBack]") ? null : root);
 }
@@ -46,14 +43,14 @@ const snap = (el, top, left) => el && (Math.abs(el.scrollTop - top) > 0.5 || Mat
 const scrolls = el => el && (el.scrollTop || el.scrollLeft || el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth);
 /** Every element in the route that scrolls or is scrolled. */
 const inside = r => [r, ...r.querySelectorAll("*")].filter(scrolls);
-/** What a scroll to an element of the route can move: those, the route's ancestors that scroll, and the document's. */
-function scrollers(r) {
-  const out = [document.scrollingElement];
-  for (let el = r.parentElement; el; el = el.parentElement) if (el !== document.scrollingElement && scrolls(el)) out.push(el);
-  return [...out, ...inside(r)];
-}
-function keep(r, at = entry()) {
-  if (at != null) kept.set(at, new Map(scrollers(r).map(el => [reference(el), [el.scrollTop, el.scrollLeft]])));
+/** While pictures load, only the ancestors of the held target can move with scrollIntoView. */
+function keep(r, at = entry(), target) {
+  if (!r || at == null) return;
+  const place = (target && kept.get(at)) || new Map(), save = el => place.set(reference(el), [el.scrollTop, el.scrollLeft]);
+  save(document.scrollingElement);
+  for (let el = (target ?? r).parentElement; el; el = el.parentElement) if (el !== document.scrollingElement && scrolls(el)) save(el);
+  if (!target) inside(r).forEach(save);
+  kept.set(at, place);
 }
 /** The fragment of a location: everything after its first `#`. */
 const fragmentOf = url => { const at = url?.indexOf("#") ?? -1; return at < 0 ? "" : url.slice(at + 1); };
@@ -75,10 +72,8 @@ export function bind(person) { navigation = person; }
  * hold of an earlier one ends. */
 export function arm(root, op, person) {
   navigation = person;
-  const r = route(root, op.top), at = entry();
-  if (op.pushed && r && at != null) {
-    keep(r, at - 1);
-  }
+  const at = entry();
+  if (op.pushed && at != null) keep(route(root, op.top), at - 1);
   held?.abort();
   armed = { visit: op.top, fragment: op.fragment, activation: op.activation, traversal: !!op.traversal, since: op.since ?? person.personScrolls, person };
 }
@@ -108,8 +103,9 @@ function hold(r, target, visit, fragment, person) {
   const h = holding(), since = person?.personScrolls, again = () => {
     if (!target.isConnected || person?.personScrolls !== since || !shows(visit, fragment)) return h.abort();
     target.scrollIntoView(instant);
-    keep(r);
-    if (!loading()) h.abort();
+    const pending = loading();
+    keep(r, entry(), pending ? target : null);
+    if (!pending) h.abort();
   };
   for (const type of ["load", "error"]) r.addEventListener(type, again, { capture: true, signal: h.signal });
 }

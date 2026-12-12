@@ -7,6 +7,7 @@ import { hostFixtureFile, glueDeclarations } from './tests/glue-fixture.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 
 class El {
+  scans = 0;
   constructor(attrs = {}, parent = null) {
     this.attrs = new Map(Object.entries(attrs)); this.parentElement = parent; this.children = []; parent?.children.push(this);
     this.scrollTop = 0; this.scrollLeft = 0; this.scrollHeight = 0; this.clientHeight = 0; this.scrollWidth = 0; this.clientWidth = 0;
@@ -21,7 +22,7 @@ class El {
   removeAttribute(k) { this.attrs.delete(k); }
   all() { return this.children.flatMap(c => [c, ...c.all()]); }
   querySelectorAll(sel) {
-    if (sel === '*') return this.all();
+    if (sel === '*') { this.scans++; return this.all(); }
     if (sel === 'img') return this.all().filter(e => e.attrs.has('img'));
     const name = sel.slice(1, -1);
     return this.all().filter(e => e.attrs.has(name));
@@ -66,7 +67,9 @@ test("the hold while pictures load ends at the app's own scroll, a newer navigat
   const held = ends => {
     f.arm(root, { top: 1, fragment: 'moves', activation: 2, since: person.personScrolls }, person);
     f.scroll(root, 1, 'moves', log, 2);
+    const scans = route.scans;
     route.fire('load');
+    expect(route.scans).toBe(scans);
     expect(target.aligned).toBe(2); // the scroll, then the hold's own
     ends();
     route.fire('load');
