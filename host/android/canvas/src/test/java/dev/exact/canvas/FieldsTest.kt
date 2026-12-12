@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.text.InputType
 import android.view.ContentInfo
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
@@ -478,6 +479,50 @@ class FieldsTest {
         assertEquals(28, port.height)
         assertEquals(80f, port.translationY, 0f)
         assertEquals(-20f, port.getChildAt(0).translationY, 0f)
+    }
+
+    @Config(shadows = [ComposingHost::class])
+    @Test fun aFocusedFieldCoveredWholeKeepsItsFocus() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val fields = Fields(activity)
+        val root = FrameLayout(activity).apply { addView(fields, FrameLayout.LayoutParams(400, 800)) }
+        activity.setContentView(root)
+        root.measure(android.view.View.MeasureSpec.makeMeasureSpec(400, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY))
+        root.layout(0, 0, 400, 800)
+        fields.told(statement(listOf(Told(1, 20f, 100f, 200f, 48f, 1, flags = 0, value = "hello"))))
+        val port = fields.getChildAt(0) as FrameLayout
+        val text = port.getChildAt(0) as EditText
+        assertTrue(text.requestFocus())
+        assertTrue(text.isFocused)
+
+        // The clip no longer reaches the field, as when the keyboard lifts a bar over it: the port is not left empty,
+        // because the platform takes the focus from a view of no size.
+        fields.told(statement(listOf(Told(1, 20f, 100f, 200f, 48f, 1, flags = 0, value = "hello", clip = floatArrayOf(0f, 500f, 400f, 100f)))))
+        ShadowLooper.idleMainLooper()
+        assertEquals("covered whole, a focused field's port keeps a pixel", 1, port.width)
+        assertEquals(1, port.height)
+        assertTrue("and keeps the focus", text.isFocused)
+
+        assertTrue("no retained pixel can receive a drag", port.x + port.width <= 0f && port.y + port.height <= 0f)
+        val down = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 21f, 101f, 0)
+        try { assertFalse("the covered field does not take a tap", fields.touch(down)) } finally { down.recycle() }
+        assertEquals(20f, port.x + text.x, 0f)
+        assertEquals(100f, port.y + text.y, 0f)
+        fields.told(statement(listOf(Told(1, 20f, 100f, 200f, 48f, 1, value = "hello"))))
+        assertEquals(200, port.width)
+        assertEquals(48, port.height)
+        assertEquals(20f, port.x, 0f)
+        assertEquals(100f, port.y, 0f)
+        assertTrue(text.isFocused)
+
+        // Once the focus goes, the port is empty again, as for any field covered whole.
+        fields.told(statement(listOf(Told(1, 20f, 100f, 200f, 48f, 1, value = "hello", clip = floatArrayOf(0f, 500f, 400f, 100f)))))
+        text.clearFocus()
+        ShadowLooper.idleMainLooper()
+        assertFalse(text.isFocused)
+        assertEquals(0, port.width)
+        assertEquals(0, port.height)
     }
 
     @Test fun focusingAnOffscreenHostedFieldDoesNotAskAncestorsToScroll() {
