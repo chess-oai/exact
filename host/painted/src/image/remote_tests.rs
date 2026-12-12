@@ -9,6 +9,8 @@ use std::sync::mpsc;
 
 #[path = "remote_tests/disk.rs"]
 mod disk_cache;
+#[path = "remote_tests/multiplexed.rs"]
+mod multiplexed;
 #[path = "remote_tests/redaction.rs"]
 mod redaction;
 
