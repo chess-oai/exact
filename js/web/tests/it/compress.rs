@@ -412,7 +412,12 @@ const checks = async (origin, sets, app) => {
     return { size: [b.width, b.height], points: points.map(([x, y]) => [...c.getImageData(x, y, 1, 1).data]) };
   };
   const t = report.transform = {};
-  const turned = await fs.transformImage('app:/tmp/in.jpg', 'app:/data/turned', { rotate: 90, metadata: 'keep' });
+  const encode = OffscreenCanvas.prototype.convertToBlob;
+  let surface;
+  OffscreenCanvas.prototype.convertToBlob = function (options) { surface = this; return encode.call(this, options); };
+  const turned = await fs.transformImage('app:/tmp/in.jpg', 'app:/data/turned', { rotate: 90, metadata: 'keep' })
+    .finally(() => { OffscreenCanvas.prototype.convertToBlob = encode; });
+  if (surface.width !== 0) throw new Error('transform kept its output canvas');
   const [top, bottom] = (await at(turned.path, 'image/jpeg', [[32, 2], [32, 45]])).points;
   const turnedTags = tags(await fs.readFile(turned.path));
   t.turned = { record: turned, top, bottom, exif: Boolean(turnedTags[0x8825] || turnedTags[0x9003]) };
