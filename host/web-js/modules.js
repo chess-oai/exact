@@ -52,6 +52,11 @@ import { errorCode, object, complete, handlesAt, overlay, partial, equalJson, se
 import { hatchClock } from "./hatches.js";
 import { loadOnce } from '../web/load-once.js';
 
+// The substitute forms a plan declares none of, written false by build.mjs from its module rows.
+const PAYMENT_SHEETS = true, DEVICES = true, ARRIVALS = true, REACH = true;
+// What only the agent reads of the extensions (agent.js): a release writes it false (agent-gate.mjs).
+const AGENT_ADMITTED = true;
+
 const APP_ASSETS = null; // The generation's files under `assets/`, for `context.asset` (build.mjs; LLP 1067.001 D5).
 
 // `rows`: source → [extension.name, send, substitute, type, request, options' type, live, and for an `answersWidget`
@@ -142,7 +147,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
     return partial && p && !errorCode(p) ? overlay(structuredClone(d ?? {}), p) : p;
   };
   const valueOf = row => {
-    if (row.sub.index === "entries") return rc.value(row);
+    if (row.sub.index === "entries") return rc?.value(row);
     if (row.sub.listed) return wk.listed(row.sub.listed, row);
     let v = preferred.has(row.key) ? preferredOver(row) : restricted(row);
     if (errorCode(v)) return v;
@@ -208,7 +213,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
     const s = sp.decide(row, send, args);
     if (s) return s;
     // A tag's arrival decides its own names (LLP 1133.035 §10, `arrival.js`).
-    const arriving = ar.decide(row, send, args);
+    const arriving = ar?.decide(row, send, args);
     if (arriving) return arriving;
     if (send && row.sub.check) {
       const status = statusOf(row);
@@ -220,7 +225,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
     }
     if (send && row.sub.ceremony) return ceremonies.decide(row, args);
     if (send && row.sub.records) return { now: null }; // a signal the substitute records (LLP 1133.011 §9)
-    if (send && row.sub.shortcuts === "pin") return { now: rc.pin(row, args) };
+    if (send && row.sub.shortcuts === "pin") return { now: rc?.pin(row, args) };
     if (!send) return { now: sourceAnswer(row) };
     // A send that raises another source's value when `raise.when` matches and its optional `raise.grant` is declared.
     const answers = sibling(row, row.sub.answers);
@@ -253,7 +258,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
   const supersede = (row, name) => {
     for (const h of held.filter(h => h.name === name)) {
       // A payment sheet decides for itself what its call let go means (sheets.js).
-      if (paySheets.has(h)) { h.superseded = true; continue; }
+      if (paySheets?.has(h)) { h.superseded = true; continue; }
       retire(h); say(`device ${capability(h)} ${h.ticket} retired`); h.reject(new Failed(`${row.key}: superseded`));
     }
     const pending = forwarded.get(name);
@@ -284,9 +289,9 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       h.kept = () => !h.superseded && kept();
       held.push(h);
       if (!queued) say(`device ${capability(h)} ${h.ticket} held (agent)`);
-      ar.claimed(h);
+      ar?.claimed(h);
       if (waits === "ceremony") ceremonies.record(h, queued ? "queued" : "held");
-      if (!queued && row.sub.ceremony?.asks) paySheets.opened(h);
+      if (!queued && row.sub.ceremony?.asks) paySheets?.opened(h);
     });
   };
   const retire = h => { const i = held.indexOf(h); if (i >= 0) held.splice(i, 1); };
@@ -334,7 +339,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       return { hold: "ceremony" };
     },
     args(h) {
-      if (h.row.sub.ceremony.asks) return paySheets.args(h);
+      if (h.row.sub.ceremony.asks) return paySheets?.args(h);
       const c = h.row.sub.ceremony, declared = declaredOf(h.row);
       const client = c.clientOrigin?.web === "page" && typeof location === "object" ? location.origin : null;
       const owned = mb.ownsCeremony(h.row, h.args);
@@ -357,10 +362,10 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       if (!next) return;
       next.queued = false; next.ticket = nextTicket();
       say(`device ${capability(next)} ${next.ticket} held (agent)`);
-      if (next.row.sub.ceremony?.asks) paySheets.opened(next);
+      if (next.row.sub.ceremony?.asks) paySheets?.opened(next);
     },
     record(h, outcome) {
-      const entry = paySheets.entry(h, outcome) ?? { name: declaredOf(h.row), mediation: h.args?.mediation ?? null, rpId: h.row.sub.ceremony ? ceremonies.args(h).rpId : ceremonies.rpId(h.row, h.args), origin: h.row.sub.ceremony ? ceremonies.args(h).clientOrigin : null, outcome, ...(h.row.sub.ceremony ? mb.summary(h.row, h.args) : {}) };
+      const entry = paySheets?.entry(h, outcome) ?? { name: declaredOf(h.row), mediation: h.args?.mediation ?? null, rpId: h.row.sub.ceremony ? ceremonies.args(h).rpId : ceremonies.rpId(h.row, h.args), origin: h.row.sub.ceremony ? ceremonies.args(h).clientOrigin : null, outcome, ...(h.row.sub.ceremony ? mb.summary(h.row, h.args) : {}) };
       const i = listed.findIndex(([x]) => x === h);
       if (i >= 0) listed[i][1] = entry; else listed.push([h, entry]);
       if (listed.length > 16) listed.shift();
@@ -393,21 +398,23 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       return row.sub.ceremony ? { error: "AbortError", message: "the call was let go" } : json;
     },
   };
-  const paySheets = sheets({
+  const paySheets = PAYMENT_SHEETS ? sheets({
     release,
     grants: activeGrants,
     // Its reply is dropped (the ticket was let go), but the call must end, or it stays in flight for `clock settle`.
     retire: h => { retire(h); say(`device ${capability(h)} ${h.ticket} retired`); h.reject(new Failed(`${h.row.key}: closed after its call ended`)); ceremonies.record(h, "closed after its call ended"); ceremonies.promote(); },
-  });
-  Clocked.push(() => paySheets.deadlines());
-  After.push(() => paySheets.letGo());
+  }) : null;
+  if (paySheets) {
+    Clocked.push(() => paySheets.deadlines());
+    After.push(() => paySheets.letGo());
+  }
   const reask = keys => {
     Origin.asNone(() => commit(() => { const sources = new Set([...keys].map(k => byKey.get(k).source)); for (const r of Resources) if (sources.has(r.source)) R(r, true); }, "module"));
     for (const key of keys) globalThis.exact?.announceModule?.(key); // data code's readers
   };
   // Serial ports, HID and USB devices (LLP 1133.037 §11): `devices.js`, its readers polled as a sampled source's are.
-  const dv = devices({ byKey, preferred, say, clock, reask: keys => { if (keys.length) reask(keys); },
-    polled: row => { live.add(row.key); polls.set(row.key, clock.now); } });
+  const dv = DEVICES ? devices({ byKey, preferred, say, clock, reask: keys => { if (keys.length) reask(keys); },
+    polled: row => { live.add(row.key); polls.set(row.key, clock.now); } }) : null;
   // What answers a name: its implementation as in production (outside the agent), its implementation told it runs
   // under the agent (an interface that is its own substitute), or the substitute.
   const extensionOf = row => row.key.slice(0, row.key.indexOf("."));
@@ -546,7 +553,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
   const pictures = Object.keys(schemes).length ? packagePictures(schemes, admitPicture, instance, extension => pictureDecision(imageRows[extension])) : null;
   const tell = () => { sampled.visibility(!shown()); for (const impl of loaded.values()) impl.then(i => i?.foreground?.(shown())); };
   if (typeof addEventListener === "function") addEventListener("visibilitychange", tell);
-  (globalThis.exact ??= {}).foreground = visible => { if (agentShown !== visible) { agentShown = visible; tell(); ar.visibility(!visible); } };
+  (globalThis.exact ??= {}).foreground = visible => { if (agentShown !== visible) { agentShown = visible; tell(); ar?.visibility(!visible); } };
   // Deliver immediately so a new preference can cancel work in progress. A call waits for
   // earlier notifications. If an older callback finishes last, restore the current table.
   const tellPreferred = (extension, opening = false) => {
@@ -651,11 +658,11 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
   }
   const up = updates({ lists, rows: () => byKey.values(), say, now, changed: state => listedChanged(state),
     raise: (row, event, tap, fields) => raise(`${extensionOf(row)}.${event}`, entryArgs(tap, fields), "app") });
-  const rc = reach({ say, announce: keys => reask(keys), preferred: key => preferred.get(key) });
+  const rc = REACH ? reach({ say, announce: keys => reask(keys), preferred: key => preferred.get(key) }) : null;
   const listOf = row => [...byKey.values()].filter(r => extensionOf(r) === extensionOf(row) && r.sub.list).map(r => lists.state(r, r.sub.list.state));
   const applyEffect = (row, args) => {
-    if (ar.stops(row)) return null;
-    const reached = rc.effect(row, args, [...byKey.values()]);
+    if (ar?.stops(row)) return null;
+    const reached = rc?.effect(row, args, [...byKey.values()]);
     if (reached !== undefined) return reached;
     const name = declaredOf(row), sub = row.sub;
     if (sub.list) {
@@ -774,7 +781,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       if (origin !== "app") { Origin.personRequired?.(cause.owner); say(`${row.key}: refused, person-required (${origin} origin)`); return Promise.resolve({ error: p.denied }); }
       return new Promise(resolve => { const h = { ticket: nextTicket(), row, args, resolve, permission: p.name }; effects.push(h); say(`device permission ${h.ticket} held (agent)`); });
     }
-    const device = dv.effect(row, args);
+    const device = dv?.effect(row, args);
     if (device !== undefined) { if (errorCode(device)) say(`${name}: refused: ${errorCode(device)}`); return Promise.resolve(device); }
     const done = applyEffect(row, args);
     if (done === null) sp.effected(row, args, origin);
@@ -811,8 +818,8 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
   Origin.wakeLive = id => wk.live(id);
   // ---- events (LLP 1133.004 D6)
   const unheard = [];
-  const ar = arrivals({ rows: () => [...byKey.values()], held, preferred, release: (h, json) => { say(`device ${capability(h)} ${h.ticket} retired`); release(h, json); },
-    raise: (key, args) => raise(key, args, "device"), say, valueOf });
+  const ar = ARRIVALS ? arrivals({ rows: () => [...byKey.values()], held, preferred, release: (h, json) => { say(`device ${capability(h)} ${h.ticket} retired`); release(h, json); },
+    raise: (key, args) => raise(key, args, "device"), say, valueOf }) : null;
   const raise = (key, args, from, clocked = false) => {
     const declared = events[key];
     if (!declared) return say(`${key}: no handler hears it`);
@@ -916,7 +923,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
     time(); // on the live clock, the wall's time: a page with no timer moves no clock
     const due = [...polls].filter(([key, last]) => {
       const row = byKey.get(key), period = periodOf(row);
-      return period != null && (route(row) !== "substitute" || sampled.sampled(row) || dv.role(row)) && !asking.has(key) && !failed.has(key) && !pollEnded(row) && live.has(key) && clock.now - last >= period;
+      return period != null && (route(row) !== "substitute" || sampled.sampled(row) || dv?.role(row)) && !asking.has(key) && !failed.has(key) && !pollEnded(row) && live.has(key) && clock.now - last >= period;
     }).map(([key]) => key);
     for (const key of due) { polls.set(key, clock.now); say(`poll ${key}`); }
     if (due.length) reask(due);
@@ -981,7 +988,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
     const originError = originRefused(row, cause);
     if (originError) return { now: originError };
     // A grant matched by the argument's value fails with its own code (`SecurityError` for an RP ID, LLP 1133.011 D6).
-    const byValue = ceremonies.grants(row, args) ?? (row.sub.ceremony?.asks ? paySheets.admit(row, args) : null);
+    const byValue = ceremonies.grants(row, args) ?? (row.sub.ceremony?.asks ? paySheets?.admit(row, args) : null);
     if (byValue) { say(`${row.key}: refused, ${byValue.error}: ${byValue.message}`); return { now: byValue }; }
     const undeclared = undeclaredRefusal(row, args);
     if (undeclared) { say(`${row.key}: refused, ${undeclared.message}`); return { now: undeclared }; }
@@ -997,8 +1004,8 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
     const agentDecision = () => unsupported(row, send) ? { now: { error: "NotSupportedError" } }
       : ownedCall(row) ? { forward: true }
       : decidePermission(row, send, p, args) ?? (send && row.sub.choose ? { hold: "choose" } : null) ?? (send && row.sub.raise ? decide(row, send, args) : null) ?? { forward: true };
-    const deviceDecision = () => unsupported(row, send) ? { now: { error: "NotSupportedError" } } : decidePermission(row, send, p, args) ?? dv.decide(row, args);
-    let d = r === "agent" ? agentDecision() : dv.role(row) ? deviceDecision() : decideTimed(row, send, timeout, args);
+    const deviceDecision = () => unsupported(row, send) ? { now: { error: "NotSupportedError" } } : decidePermission(row, send, p, args) ?? dv?.decide(row, args);
+    let d = r === "agent" ? agentDecision() : dv?.role(row) ? deviceDecision() : decideTimed(row, send, timeout, args);
     // A name whose grants are per argument asks permission only for an argument it was given (LLP 1133.009 D3).
     const g = row.sub.nameGrants, asks = !g || Array.isArray(g) || Object.keys(g).some(a => given(args, a));
     if (d.hold === "permission" && !asks) d = r === "agent" ? { forward: true } : { now: { error: "TypeError" } };
@@ -1129,7 +1136,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       }
       if (h.forward) { releaseForward(h); continue; }
       const d = decideTimed(h.row, h.send, h.timeout, h.args);
-      if (d.hold) { h.waits = d.hold; h.ticket = nextTicket(); h.deadline = d.hold === "value" && h.timeout != null ? clock.now + h.timeout : null; say(`device ${capability(h)} ${h.ticket} held (agent)`); ar.claimed(h); } else release(h, d.now);
+      if (d.hold) { h.waits = d.hold; h.ticket = nextTicket(); h.deadline = d.hold === "value" && h.timeout != null ? clock.now + h.timeout : null; say(`device ${capability(h)} ${h.ticket} held (agent)`); ar?.claimed(h); } else release(h, d.now);
     }
     settleEffects(name, state);
     reask([...byKey.values()].filter(r => permissionNamed(r, name)).map(r => r.key));
@@ -1178,7 +1185,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
     return Promise.resolve(complete(d.now, row.type));
   }
   Origin.callData = callData;
-  (globalThis.exact ??= {}).extensions = {
+  if (AGENT_ADMITTED) (globalThis.exact ??= {}).extensions = {
     // A polled source's ask in flight: what a jump waits for (agent.js).
     polling: () => [...asking.keys()].some(key => byKey.get(key).sub.poll),
     // Sends answered after a span (spans.js): no request a settle waits on, and when the soonest ends.
@@ -1216,9 +1223,9 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       for (const [extension, e] of Object.entries(out)) {
         Object.assign(e, sampled.state(extension));
         sp.state(extension, e);
-        dv.state(extension, e);
-        rc.state([...byKey.values()].filter(r => extensionOf(r) === extension), e);
-        ar.state(extension, e);
+        dv?.state(extension, e);
+        rc?.state([...byKey.values()].filter(r => extensionOf(r) === extension), e);
+        ar?.state(extension, e);
         const own = ready.get(extension)?.state?.();
         if (own) e.implementation = own;
       }
@@ -1260,7 +1267,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       args: h.waits === "permission" ? { capability: h.permission, request: declaredOf(h.row), origin: "app" } : h.waits === "ceremony" ? ceremonies.args(h)
         : h.waits === "check" ? { request: declaredOf(h.row), origin: "app" }
         // A sheet shows what the call asked (the properties, the event).
-        : h.waits === "choose" ? { request: declaredOf(h.row), origin: "app", options: h.args ?? {} } : h.waits === "device" ? dv.ticket(h).args : { request: declaredOf(h.row) } } })),
+        : h.waits === "choose" ? { request: declaredOf(h.row), origin: "app", options: h.args ?? {} } : h.waits === "device" ? dv?.ticket(h)?.args : { request: declaredOf(h.row) } } })),
       ...effects.map(h => ({ name: h.row.key, ticket: h.ticket, device: { capability: "permission", args: { capability: h.permission, request: declaredOf(h.row), origin: "app" } } }))],
     // `tap @t allow|deny|cancel`, `type @t <value>`, `tap @ref` on a listed entry; undefined for a ticket that is not a module's.
     answer(req) {
@@ -1286,7 +1293,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       const h = held.find(x => x.ticket === req.ticket);
       if (!h) return undefined;
       const cap = capability(h);
-      if (h.waits === "ceremony" && h.row.sub.ceremony.asks) return paySheets.answer(h, req);
+      if (h.waits === "ceremony" && h.row.sub.ceremony.asks) return paySheets?.answer(h, req);
       if (h.waits === "ceremony") {
         const c = h.row.sub.ceremony;
         if (req.op === "tap") {
@@ -1336,11 +1343,11 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       }
       // A device's chooser (LLP 1133.037 D2): `tap @t <id>` or `cancel`.
       if (h.waits === "device") {
-        const choices = dv.ticket(h).choices;
+        const choices = dv?.ticket(h)?.choices ?? [];
         if (req.op !== "tap") return { error: `@${h.ticket} (${cap}): answered by tap, not type` };
         if (req.choice !== "cancel" && !choices.includes(req.choice)) return { error: `@${h.ticket} (${cap}): tap takes ${["cancel", ...choices].join(" | ")}, not ${req.choice}` };
         say(`device ${cap} ${h.ticket} ${req.choice === "cancel" ? "cancelled" : `answered: ${req.choice}`}`);
-        release(h, dv.chosen(h, req.choice));
+        release(h, dv?.chosen(h, req.choice));
         return { ticket: req.ticket, capability: cap, answered: req.choice, delivery: "substituted" };
       }
       if (h.waits === "permission") {
@@ -1373,7 +1380,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       const from = sibling(h.row, h.row.sub.from);
       if (req.op === "tap") {
         // A further tap the ticket takes (`taps`: a scan's `timeout`).
-        const taps = ar.taps(h.row);
+        const taps = ar?.taps(h.row) ?? [];
         if (req.choice !== "cancel" && !taps.includes(req.choice)) return { error: `@${h.ticket} (${cap}): tap takes ${["cancel", ...taps].join(" | ")}, not ${req.choice}` };
         say(`device ${cap} ${h.ticket} ${req.choice === "cancel" ? "cancelled" : `answered: ${req.choice}`}`);
         release(h, (req.choice === "cancel" ? h.row.sub.cancel : h.row.sub.taps[req.choice]) ?? { error: "NotSupportedError" });
@@ -1401,7 +1408,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
         const word = agentWord(key);
         if (word) {
           if (!clearing(v) && !wordFits(word, v)) return { error: `prefer extension: \`${key}\` is a ${word}` };
-          const refused = phase !== "restore" && !clearing(v) && ar.refusal(key, v, group);
+          const refused = phase !== "restore" && !clearing(v) && ar?.refusal(key, v, group);
           if (refused) return { error: refused };
           continue;
         }
@@ -1441,7 +1448,7 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
         if (clearing(v)) preferred.delete(key); else preferred.set(key, v);
         if (row) sampled.prefer(row, clearing(v) ? null : v);
         if (launching) continue;
-        dv.preferred(key);
+        dv?.preferred(key);
         say(`prefer extension ${key}`);
         if (row?.sub.changes) sp.changed(row, before, valueOf(row));
       }
@@ -1455,14 +1462,14 @@ export function modules(rows, bound = {}, views = {}, events = {}) {
       }
       for (const extension of told) tellPreferred(extension);
       // A field word's change is an arrival, once every word is set.
-      for (const [key, before] of moved) ar.moved(key, before, preferred.get(key));
+      if (ar) for (const [key, before] of moved) ar.moved(key, before, preferred.get(key));
       settleValues();
       const keys = Object.keys(group).filter(k => byKey.has(k));
       if (keys.length) reask(keys);
       return { extension: Object.fromEntries(preferred), permission: Object.fromEntries(permission) };
     },
   };
-  if (globalThis.__exactLaunchSubstitutes && agentMode()) {
+  if (AGENT_ADMITTED && globalThis.__exactLaunchSubstitutes && agentMode()) {
     const { values, restore } = globalThis.__exactLaunchSubstitutes;
     const result = globalThis.exact.extensions.prefer({ extension: values }, restore ? "restore" : "launch");
     if (result.error) throw new Error(result.error);

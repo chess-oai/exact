@@ -31,6 +31,7 @@ import { writers } from './writers.mjs';
 import { namesFetchOptions } from './stream-names.mjs';
 import { applySiteBase, bindRuntimeConstants, bundleHostModule, copyBytes, developmentSecretPrefix, developmentStatePrefix, localImports, mainBootWaits, NOOP_THEME_COLOR, releaseAuthReturnKey, releaseSecretPrefix, releaseStatePrefix, stageHostGlue, themeColorInert, writeFalse } from './glue.mjs';
 import { gateAgent } from './agent-gate.mjs';
+import { unusedModuleForms } from './glue.mjs';
 import { collectMediaAssetHashes, contentName, contentNames, createAssetHasher, deferredChunks, emitBakedMarkdown, inlineScript, languageHead, noopAssetHasher, reachableChunks, rewriteCssAssets, rewriteHtmlHrefAssets, rewriteManifestAssets, rewriteSoundTable, runtimeManualChunks, splitLanguages } from './content-names.mjs';
 import { targetsWeb } from '../../scripts/app-cli.mjs';
 import { bakeRustPlan, buildEditor, buildFlow, buildMarkdown, buildModule, buildMotion, stageBakePlans, moduleSources, undeclaredRustData, fresh, recordFrameAssets, frameAnswer, frameFixture, frameURL, leafTaken, givenModule, moduleGrants, moduleHostImports, mountResolver, prepareWebSources, resolveTypeScriptMounts, stageTypeScript, webCompiler, inspectHooked, withInspectHooks, withoutDev, withRuntimeStamp, sizeWarning, entrySizeReport } from './module.mjs';
@@ -729,6 +730,7 @@ vgen.write('main.js', [
 ].join('\n'));
 for (const f of ['agent.js', 'boot-fonts.js', 'check.js', 'perf.js', 'seam.js', 'ts-seed.js', 'rust-data.js', 'rust-host.js', 'rust-link.js', 'canvas-capture.js', 'list.js', 'list-reveal.js', 'list-slack.js', 'list-visible.js', 'list-text.js', 'served-keys.js', 'facts.js', 'output.js', 'store.js', 'fetches.js', 'modules.js', 'declared-values.js', 'permissions.js', 'sheets.js', 'samples.js', 'wakes.js', 'reach.js', 'devices.js', 'members.js', 'arrival.js', 'calls.js', 'update.js', 'spans.js', 'package-session.js', 'views.js', 'pictures.js', 'markdown.js', 'image-link.js', 'symbols-link.js', 'symbols.js', 'image-source.js', 'image-pass.js', 'motion.js', 'drag-target.js', 'transform.js', 'svg-transform.js', 'dataset.js', 'format.js', 'format-locale.js', 'hatches.js', 'arrange.js', 'reorder.js', 'flow.js', 'native.js', 'shared.js', 'store-reader.js', 'iframes.js', 'list-items.js', 'button-fill.js']) stageJs(f);
 vgen.bindConstants([['modules.js', 'APP_ASSETS', appAssets]]);
+flagFalse('modules.js', unusedModuleForms(parsedPlan().program).map(name => [name, false]));
 const checkpointSource = hostSrc(resolve(here, 'page-checkpoint.js')), checkpointFaultImport = "import { checkpointFaults } from '../web/faults.js';";
 if (!checkpointSource.includes(checkpointFaultImport)) throw new Error('page-checkpoint.js no longer imports checkpointFaults');
 const checkpointFlags = [...!pageModules ? ['PAGE_MODULE'] : [], ...!bootAutofocus ? ['BOOT_AUTOFOCUS'] : [], ...!earlyFocus ? ['EARLY_FOCUS'] : []];

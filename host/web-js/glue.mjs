@@ -60,6 +60,34 @@ export function bindRuntimeConstants(dir, bindings) {
   }
 }
 
+// modules.js's substitute forms by the sub keys a module row declares one with (sheets.js, devices.js, arrival.js, reach.js).
+const MODULE_FORMS = [['PAYMENT_SHEETS', ['asks']], ['DEVICES', ['device', 'devices']], ['ARRIVALS', ['arrival', 'stops']], ['REACH', ['index', 'shortcuts']]];
+
+/** The modules.js forms no row of the plan's `$modules` call declares, from `program`, the plan's parse: the call's
+ * first argument is the compiler's whole row list (facts.rs `module_rows`), each row an array whose element 2 is its
+ * substitute (`sub`). Only that element's keys count, at any depth; a row's other elements (an `answersWidget`
+ * source's readers, under a computed key) and string values never do. None for a plan that calls no `$modules`. */
+export function unusedModuleForms(program) {
+  let rows = null;
+  const find = node => {
+    if (rows || !node || typeof node !== 'object') return;
+    if (node.type === 'CallExpression' && node.callee?.type === 'Identifier' && node.callee.name === '$modules') { rows = node.arguments[0]; return; }
+    for (const k in node) if (k !== 'start' && k !== 'end') find(node[k]);
+  };
+  find(program);
+  if (rows?.type !== 'ObjectExpression') return [];
+  const declared = new Set();
+  const keys = node => {
+    if (node?.type === 'ObjectExpression') for (const p of node.properties) {
+      if (p.type !== 'Property') continue;
+      if (!p.computed) declared.add(p.key.type === 'Identifier' ? p.key.name : p.key.value);
+      keys(p.value);
+    } else if (node?.type === 'ArrayExpression') node.elements.forEach(keys);
+  };
+  for (const p of rows.properties) if (p.type === 'Property' && p.value.type === 'ArrayExpression') keys(p.value.elements[2]);
+  return MODULE_FORMS.filter(([, words]) => !words.some(w => declared.has(w))).map(([name]) => name);
+}
+
 /** `code`, the source of `file`, with each constant in `names` that it declares true written false, so the bundler
  * drops what the constant gates; one it no longer declares fails the build by name. */
 export function writeFalse(code, file, names) {
