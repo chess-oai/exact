@@ -822,16 +822,17 @@ export function snapshotOf(app, opts, exactRoot) {
 
 /** The per-machine cache root for warm deploys when the caller sets no external `CARGO_TARGET_DIR`.
  * Lives under `~/.cache/exact/deploy` (or `$XDG_CACHE_HOME/exact/deploy`), outside every live repository
- * so Cargo never walks into a mutable checkout's configuration. Returns null if the resolved path sits
- * inside any of `liveDirs`. */
+ * so Cargo never walks into a mutable checkout's configuration. The lock needs the real path.
+ * Return null if either path is inside a live repository. */
 export function defaultDeployCache(liveDirs, env = process.env) {
   const base = env.XDG_CACHE_HOME && isAbsolute(env.XDG_CACHE_HOME)
     ? env.XDG_CACHE_HOME
     : resolve(env.HOME ?? homedir(), '.cache');
   const candidate = resolve(base, 'exact/deploy');
+  const cache = canonicalPath(candidate);
   const liveRepos = [...new Set(liveDirs.map((dir) => repoTop(dir)))];
-  if (liveRepos.some((repo) => inside(repo, candidate) || inside(repo, canonicalPath(candidate)))) return null;
-  return candidate;
+  if (liveRepos.some((repo) => inside(repo, candidate) || inside(repo, cache))) return null;
+  return cache;
 }
 
 function commonParent(paths) {

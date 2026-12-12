@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
-import { assertCapturedPackageDependencies, contractCompiler, disposeSnapshot, materializeSnapshot, snapshotOf, sourcePaths } from './deploy.mjs';
+import { assertCapturedPackageDependencies, contractCompiler, defaultDeployCache, disposeSnapshot, materializeSnapshot, snapshotOf, sourcePaths } from './deploy.mjs';
 import { pinned } from './test-workspace.mjs';
 
 const parent = realpathSync.native(tmpdir());
@@ -929,6 +929,21 @@ test('deploy honors semver overrides, optional peers, unused overrides, slash-sc
   run(tgzSrc, process.execPath, 'pm', 'pack', '--destination', join(capApp, 'bundles'));
   expect(() => assertCapturedPackageDependencies(capApp, capRoot)).not.toThrow();
 }, 60000);
+
+test('deploy uses the real cache path and refuses either path inside the app repository', () => {
+  const root = mkdtempSync(join(fixture, 'cache-'));
+  const app = join(root, 'app'), disk = join(root, 'disk');
+  const linkKind = process.platform === 'win32' ? 'junction' : 'dir';
+  const cache = home => defaultDeployCache([app], { XDG_CACHE_HOME: home });
+  expect(spawnSync('git', ['init', '-q', app]).status).toBe(0);
+  mkdirSync(disk);
+  symlinkSync(disk, join(root, 'exact'), linkKind);
+  expect(cache(root)).toBe(join(disk, 'deploy'));
+  symlinkSync(disk, join(app, 'exact'), linkKind);
+  expect(cache(app)).toBeNull();
+  symlinkSync(mkdtempSync(join(app, 'inside-')), join(disk, 'deploy'), linkKind);
+  expect(cache(root)).toBeNull();
+});
 
 test('sourcePaths escapes glob characters in app directory names (#2884)', () => {
   const repo = mkdtempSync(join(fixture, 'glob-root-'));
