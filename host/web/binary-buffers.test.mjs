@@ -9,15 +9,17 @@ import { modulePrelude } from '../web-js/glue.mjs';
 const binary = readFileSync(new URL('../../js/src/binary.js', import.meta.url), 'utf8');
 const prelude = modulePrelude(fileURLToPath(new URL('../..', import.meta.url)));
 
-function realm() {
+function realm(setup = '') {
   const context = createContext({ Headers, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal });
-  runInContext(binary, context);
+  runInContext(setup + binary, context);
   runInContext('globalThis.said = f => { try { return f(); } catch (e) { return `${e.name}: ${e.message}`; } };', context);
   return context;
 }
 
-test('web fetches keep byte bodies on the string door as base64 copies', () => {
-  const context = realm(), requests = [];
+for (const encoder of ['built-in', 'fallback']) test(`web fetches keep base64 copies of byte bodies (${encoder})`, () => {
+  const context = realm(encoder === 'fallback' ? 'delete Uint8Array.prototype.toBase64;' : `
+    const encode = Uint8Array.prototype.toBase64;
+    Uint8Array.prototype.toBase64 = function () { globalThis.encoded = true; return encode.call(this); };`), requests = [];
   context.crypto = crypto;
   context.__exact_host = (op, ticket, wire) => {
     if (op === 1) requests.push({ ticket, ...JSON.parse(wire) });
@@ -34,6 +36,7 @@ test('web fetches keep byte bodies on the string door as base64 copies', () => {
     __exact_call('upload', '[]', 'resource');
   `, context);
   // One request for each body, in order; the call took id 1 from the counter it shares with them (prelude.js `nextId`).
+  expect(!!context.encoded).toBe(encoder === 'built-in');
   expect(requests.map(r => r.ticket)).toEqual(['2', '3', '4', '5', '6', '7', '8']);
   expect(requests.map(r => r.body_base64)).toEqual(['', '', 'AA==', 'AP8=', 'AP+A', 'CQD/gAk=', undefined]);
   expect(requests.map(r => r.body)).toEqual(['', '', '', '', '', '', 'text']);
