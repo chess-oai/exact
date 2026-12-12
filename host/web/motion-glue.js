@@ -227,14 +227,15 @@ export function motionController({views,now,generation,request,applyBatch,inert,
   const declarations=`${timelineSources},[style*="--exact-scroll-timeline"],[style*="--exact-view-timeline"]`;
   const exiting=el=>!!el.closest?.('[data-exiting],[data-exact-dismissing]');
   const declared=(el,name)=>exiting(el)?undefined:['--exact-scroll-timeline','--exact-view-timeline'].some(p=>el.style.getPropertyValue(p).trim()===name)?'css':timelineName(el)[0]===name?el:undefined;
-  const timelineSource=(consumer,name)=>{
+  const timelineSource=(consumer,name,byScope)=>{
     if(!name.startsWith('--'))return 'css';
     for(let el=consumer;el?.style;el=el.parentElement) {
       const own=declared(el,name);
       if(own)return own;
       const scope=scopes(el,name);
       if(!scope)continue;
-      const found=[...el.querySelectorAll(declarations)].filter(s=>{if(!declared(s,name))return false;while(!scopes(s,name))s=s.parentElement;return s===el;});
+      const pool=byScope?.get(el)??[...el.querySelectorAll(declarations)];byScope?.set(el,pool);
+      const found=pool.filter(s=>{if(!declared(s,name))return false;while(!scopes(s,name))s=s.parentElement;return s===el;});
       if(found.length===1)return declared(found[0],name);
       if(found.length||scope===1)return null;
     }
@@ -260,7 +261,8 @@ export function motionController({views,now,generation,request,applyBatch,inert,
   function followTimelines() {
     for(const el of document.querySelectorAll('[data-exact-timeline-inactive]'))if(!el.style.getPropertyValue('--exact-animation-timeline').trim())el.removeAttribute('data-exact-timeline-inactive');
     for(const [el,wrote] of handedToCss)if(!el.isConnected)handedToCss.delete(el);else if(!el.style.getPropertyValue('--exact-animation-timeline').trim()){el.style.removeProperty('animation-timeline');const authored=el.style.getPropertyValue('--exact-animation-play-state').trim();if(wrote&&el.style.getPropertyValue('animation-play-state').trim()===wrote&&authored!==wrote)el.style.removeProperty('animation-play-state');handedToCss.delete(el);}
-    for(const el of document.querySelectorAll(timelineSources))if(!exiting(el))followTransition(el);
+    const dragSources=document.querySelectorAll(timelineSources),byScope=new Map();
+    for(const el of dragSources)if(!exiting(el))followTransition(el);
     // A commit may make a consumer resolve its name to another source, an
     // inactive timeline or no timeline while the old source's release still
     // plays. Transfer its displayed sample and stop it before seeking.
@@ -276,7 +278,7 @@ export function motionController({views,now,generation,request,applyBatch,inert,
         const cssLive=list.filter(a=>a.animationName!==undefined),cssIdx=cssLive.indexOf(basis),states=playStates(consumer,cssLive);
         if(consumer.isConnected&&!exiting(consumer)&&sourceName===record.name&&sourceAxis===record.axis&&name===record.name
           &&currentRange.length===2&&currentRange.every((v,i)=>v===range[i])&&states[cssIdx]!=='paused'
-          &&timelineSource(consumer,name)===record.source&&index>=0&&sameSnapshot(basis,snapshot,index))return true;
+          &&timelineSource(consumer,name,byScope)===record.source&&index>=0&&sameSnapshot(basis,snapshot,index))return true;
         if(consumer.isConnected&&!exiting(consumer)&&index>=0&&range.length===2&&range[1]!==range[0])
           seekDrag(basis,(sourcePos(record.source,record.axis)-range[0])/(range[1]-range[0]));
         animation.cancel();return false;
@@ -290,7 +292,7 @@ export function motionController({views,now,generation,request,applyBatch,inert,
     }
     const covered=new Set([...followers.values()].flatMap(record=>record.animations.map(f=>f.basis)));
     const sources=new Map();
-    for(const el of document.querySelectorAll(timelineSources)) {
+    for(const el of dragSources) {
       if(exiting(el))continue;
       const [name,axis='y']=el.style.getPropertyValue('--exact-drag-timeline').trim().split(/\s+/);
       let v=[...held.values()].find(h=>h.el===el&&h.property==='translate'&&local(h))?.value,moving=false;
@@ -309,7 +311,7 @@ export function motionController({views,now,generation,request,applyBatch,inert,
       }
       // No timeline in scope: detach any stale handed CSS timeline and keep
       // the animations' time (0 if new), as Chrome's and the engine's do.
-      const source=timelineSource(el,name);
+      const source=timelineSource(el,name,byScope);
       if(source===undefined) {
         if(handed&&name.startsWith('--')) {
           if(cssTimelines){el.style.setProperty('animation-timeline','none');handedToCss.set(el,null);}

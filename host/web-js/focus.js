@@ -6,7 +6,7 @@
 // rebuilt offered (`offerAll`), so none takes the focus later; a fresh boot's hidden or disabled
 // field may still take it when it is shown. A commit looks only while a field may be waiting: one
 // was built or bound since the last look, or that look passed one not yet offered.
-import { inertAncestor } from './navigation.js';
+import { inertAncestor, treeWatch } from './navigation.js';
 // False where the plan cannot carry an `autofocus` field or early focus on a rendered document (build.mjs): boot needs
 // no autofocus tracking, deferred offer, waiting-row tracking, or mount-abort cleanup, and the bundler drops what they gate.
 export const AUTOFOCUS = true;
@@ -18,6 +18,23 @@ const postBoot = BOOT_AUTOFOCUS ? new WeakSet() : null;
 // module heard, where the offer lands on its field (page-checkpoint.js `early`); null otherwise.
 let restarting = false, looking = true, waiting = null, inBoot = null, bootMode = null, take = null;
 const candidates = '[autofocus], [data-autofocus="true"]';
+const candidatesCache = AUTOFOCUS ? new WeakMap() : null;
+function autofocusCandidates(root) {
+  if (!root?.querySelectorAll) return [];
+  if (!globalThis.MutationObserver?.prototype.takeRecords) return root.querySelectorAll(candidates);
+  const watch = treeWatch(root);
+  const gen = watch.generation('autofocus', 'data-autofocus');
+  const cached = candidatesCache.get(root);
+  if (cached && cached.gen === gen) return cached.list;
+  const native = watch.carrying('autofocus');
+  const data = watch.carrying('data-autofocus').filter(el => el.getAttribute('data-autofocus') === 'true');
+  let list;
+  if (!data.length) list = native;
+  else if (!native.length) list = data;
+  else list = [...new Set([...native, ...data])].sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+  candidatesCache.set(root, { gen, list });
+  return list;
+}
 
 /** `mount.js` reports rows still waiting for their adoption slice (`wait`) and whether boot or lazy adoption is
  * currently constructing or adopting nodes (`booting`): `wait()` whether any remain, `wait(el)` whether one precedes
@@ -32,7 +49,7 @@ export const waitRows = (wait, booting = null) => {
  * and unfocusable ones move to `postBoot` so a later commit that shows or enables them still focuses them. */
 function suppress(root) {
   if (!root?.querySelectorAll) return;
-  for (const el of root.querySelectorAll(candidates)) {
+  for (const el of autofocusCandidates(root)) {
     if (offered.has(el) || postBoot.has(el)) continue;
     if (waiting?.(el, true)) { looking = true; continue; }
     if (focusable(el)) offered.add(el);
@@ -75,7 +92,7 @@ export function resumeAutofocus(root = rootOf()) {
     return;
   }
   looking = false;
-  for (const el of root.querySelectorAll(candidates)) {
+  for (const el of autofocusCandidates(root)) {
     if (offered.has(el)) continue;
     looking = true;
     if (waiting?.(el)) return;
@@ -160,8 +177,16 @@ export function within(held, f) {
 
 const rootOf = () => globalThis.document?.getElementById?.('exact-root');
 /** Whether `el` can take the focus as the plan shows it: rendered, visible, enabled and not inert. */
+// Fast-reject closed `<dialog>` ancestors before `getClientRects()` so autofocus candidates inside unshown dialogs
+// do not force synchronous style/layout on every boot or commit.
+const inClosedDialog = el => {
+  for (let n = el.parentElement; n; n = n.parentElement) {
+    if (n.localName === 'dialog' && !n.hasAttribute('open')) return true;
+  }
+  return false;
+};
 export const focusable = el =>
-  (AUTOFOCUS || EARLY_FOCUS) && el.getClientRects().length > 0 && !inertAncestor(el) && !el.matches(':disabled') && getComputedStyle(el).visibility === 'visible';
+  (AUTOFOCUS || EARLY_FOCUS) && !inClosedDialog(el) && el.getClientRects().length > 0 && !inertAncestor(el) && !el.matches(':disabled') && getComputedStyle(el).visibility === 'visible';
 
 /** Boot's own `autofocus` pass on a page whose plan renders a document (mount.js), run by its early acts' replay
  * (page-checkpoint.js `early`). `stay` is true when the reader left focus on `body` on an adopted rendered page before
@@ -183,7 +208,7 @@ export function autofocus(root = rootOf()) {
   const token = running ?? dispatching, by = token && !token.dead ? token.el : null;
   if (restarting || !looking || !root?.querySelectorAll) return;
   looking = false;
-  for (const el of root.querySelectorAll(candidates)) {
+  for (const el of autofocusCandidates(root)) {
     if (offered.has(el)) continue;
     looking = true;
     if (BOOT_AUTOFOCUS && bootMode === 'suppress' && !postBoot.has(el)) {
@@ -215,7 +240,7 @@ export function autofocus(root = rootOf()) {
 /** A carried restart's rebuilt fields: none takes the focus later. */
 export function offerAll(root = rootOf()) {
   if (!AUTOFOCUS) return;
-  if (root?.querySelectorAll) for (const el of root.querySelectorAll(candidates)) offered.add(el);
+  if (root?.querySelectorAll) for (const el of autofocusCandidates(root)) offered.add(el);
   restarting = false;
   if (BOOT_AUTOFOCUS) bootMode = take = null;
 }

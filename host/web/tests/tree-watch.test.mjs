@@ -359,3 +359,100 @@ check('panelsOf honors id shadowing inside routes without re-querying on route t
     await page.close();
   } finally { await browser.close(); }
 }, 60000);
+
+check('panelsOf does not walk non-route descendants and updates when tablist/tabpanel/exiting/list-item/route boundary changes', async () => {
+  const browser = await suiteBrowser('chromium');
+  try {
+    const page = await watchPage(browser);
+    const got = await page.evaluate(() => {
+      const root = document.getElementById('exact-root');
+      // A root with many non-route descendants (chrome + closed dialogs without navigationKey),
+      // plus a tablist inside a nested route (must be ignored) and a root-owned tablist.
+      const filler = Array.from({ length: 400 }, (_, i) => `<div><span>f${i}</span></div>`).join('');
+      root.innerHTML = `<main id="nav" navigationBack="" navigationKey="a">
+        <div id="chrome">${filler}</div>
+        <dialog id="dlg">${filler}</dialog>
+        <div navigationKey="nested-route">
+          <div role="tablist"><button role="tab" aria-controls="p1">Nested</button></div>
+        </div>
+        <div id="root-tabs" role="tablist">
+          <div id="tab-wrap" data-exact-list-item=""><button role="tab" aria-controls="p1">One</button></div>
+          <button role="tab" aria-controls="p2">Two</button>
+        </div>
+        <div role="tabpanel" id="p1"><div navigationKey="a"></div></div>
+        <div role="tabpanel" id="p2"><div navigationKey="b"></div></div>
+      </main>`;
+      const nav = document.getElementById('nav');
+      const ids = () => panelsOf(nav).map(p => p.id);
+
+      // Install the spy BEFORE the first panelsOf() call because lists.js caches Element.prototype.hasAttribute
+      // on first use. Count calls during initial + repeated + text-edit calls.
+      const origHas = Element.prototype.hasAttribute;
+      let hasCalls = 0;
+      Element.prototype.hasAttribute = function (name) {
+        hasCalls++;
+        return origHas.call(this, name);
+      };
+      let initial, repeated, afterTextEdit, afterRoleHide, afterRoleRestore, afterExiting, afterExitingClear, afterListItemPrepend, afterListItemRemove;
+      try {
+        initial = ids();
+        repeated = ids();
+        document.getElementById('chrome').firstChild.firstChild.textContent = 'edited';
+        afterTextEdit = ids();
+      } finally {
+        Element.prototype.hasAttribute = origHas;
+      }
+
+      // Structural mutations still invalidate the cache and update panelsOf accurately.
+      const tabs = document.getElementById('root-tabs');
+      tabs.setAttribute('role', 'presentation');
+      afterRoleHide = ids();
+      tabs.setAttribute('role', 'tablist');
+      afterRoleRestore = ids();
+      const p2 = document.getElementById('p2');
+      p2.setAttribute('data-exiting', '');
+      afterExiting = ids();
+      p2.removeAttribute('data-exiting');
+      afterExitingClear = ids();
+
+      // Prepending a plain element (carrying no tracked attribute) inside a data-exact-list-item wrapper
+      // changes listRow(c) -> viewChildren(list) and must invalidate tabsCache.
+      const tabWrap = document.getElementById('tab-wrap');
+      const p2Tab = tabs.querySelector('[aria-controls="p2"]');
+      p2Tab.remove();
+      const beforePrepend = ids();
+      const plain = document.createElement('span');
+      tabWrap.prepend(plain);
+      afterListItemPrepend = ids();
+      plain.remove();
+      afterListItemRemove = ids();
+
+      return {
+        initial,
+        repeated,
+        afterTextEdit,
+        hasCalls,
+        afterRoleHide,
+        afterRoleRestore,
+        afterExiting,
+        afterExitingClear,
+        beforePrepend,
+        afterListItemPrepend,
+        afterListItemRemove,
+      };
+    });
+    expect(got.initial).toEqual(['p1', 'p2']);
+    expect(got.repeated).toEqual(['p1', 'p2']);
+    expect(got.afterTextEdit).toEqual(['p1', 'p2']);
+    // Must not walk the 1,600+ non-route filler nodes (unpatched makes ~9,600+ hasAttribute calls across 3 calls).
+    expect(got.hasCalls).toBeLessThan(200);
+    expect(got.afterRoleHide).toEqual([]);
+    expect(got.afterRoleRestore).toEqual(['p1', 'p2']);
+    expect(got.afterExiting).toEqual(['p1']);
+    expect(got.afterExitingClear).toEqual(['p1', 'p2']);
+    expect(got.beforePrepend).toEqual(['p1']);
+    expect(got.afterListItemPrepend).toEqual([]);
+    expect(got.afterListItemRemove).toEqual(['p1']);
+    await page.close();
+  } finally { await browser.close(); }
+}, 60000);

@@ -114,8 +114,12 @@ function observed(root) {
     if (!carriers.size) return;
     // Elements only: a text replaced, as a count's on each keystroke, holds no carrier.
     const removed = new Set(), added = new Set();
+    const listItemCarrier = carriers.get("data-exact-list-item");
     for (const record of records) {
       if (record.type !== "childList") continue;
+      if (listItemCarrier && nodeType(record.target) === 1 && has(record.target, listItemCarrier.name)) {
+        listItemCarrier.generation++;
+      }
       for (const node of record.removedNodes) if (nodeType(node) === 1) removed.add(node);
       for (const node of record.addedNodes) if (nodeType(node) === 1) added.add(node);
     }

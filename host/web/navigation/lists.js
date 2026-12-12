@@ -28,7 +28,7 @@ const matchesEl = (el, sel) => {
   }
   return !!el.matches?.(sel);
 };
-const parentEl = (el) => {
+export const parentEl = (el) => {
   if (!el) return null;
   const N = globalThis.Node;
   if (N && el instanceof N) {
