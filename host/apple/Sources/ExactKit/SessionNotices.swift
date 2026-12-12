@@ -268,7 +268,7 @@ extension ExactSession {
         }
         taken(!refused)
         let kbRefused = refused || batch.error != nil
-        if let fold, batch.error == nil { presenter.fold = fold }
+        if let fold, !refused && batch.error == nil { presenter.fold = fold }
         #if os(iOS) || os(tvOS)
         let blocksOnly = change.screen == nil && change.insets == nil && change.regions == nil
             && change.size == nil && change.segments == nil && change.keyboard == nil && change.aspectFit == nil

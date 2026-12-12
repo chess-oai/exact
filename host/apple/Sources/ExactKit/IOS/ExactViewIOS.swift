@@ -747,7 +747,6 @@ public final class ExactView: UIView {
         // A launch resize (including rotation) uses the native owner for the new geometry.
         if fittedSize != .zero, boundsChanged, presenter.navigation.bootHolder != nil { presenter.navigation.finishBootOwner() }
         #endif
-        fittedSize = bounds.size
         // @ref LLP 1123 D1 — the document is the session view's; a
         // presentation lays its routes out in their own blocks (D2)
         let safe = safeAreaInsets
@@ -887,6 +886,7 @@ public final class ExactView: UIView {
                 primedGeometry = true
                 if session.finishPreboot() != nil {
                     if session.booted {
+                        fittedSize = bounds.size
                         fitSession()
                         return
                     }
@@ -924,7 +924,7 @@ public final class ExactView: UIView {
             // The first batch made the roots: one that covers the screen is
             // framed to it now, before anything is drawn. A refused boot made
             // none.
-            if session.booted { fitSession() }
+            if session.booted { fittedSize = bounds.size; fitSession() }
             return
         }
         // The window's size, the insets, the regions and the viewport in one
@@ -978,6 +978,7 @@ public final class ExactView: UIView {
         let viewRefused = session.view(change, fold: keyed) { taken in
             viewTaken = taken
             if taken {
+                fittedSize = bounds.size
                 presenter.owners.callCommitted()
             } else {
                 needsGeometryReport = saved.needsGeometryReport
@@ -992,13 +993,12 @@ public final class ExactView: UIView {
                 presenter.owners.callRefused()
             }
         }
-        if viewTaken == nil { presenter.owners.callCommitted() }
+        if viewTaken == nil { fittedSize = bounds.size; presenter.owners.callCommitted() }
         // Scale reports also lay out the native container, so size goes first.
         fitDisplay()
         if !viewRefused, change.insets != nil || resized { session.natives.scopesChanged() }
         if !viewRefused, reportAll || segments != lastFold {
-            lastFold = segments
-            session.segments(segments)
+            if session.segments(segments) == nil { lastFold = segments }
         }
         if keyboard.changed || (!viewRefused && resized) {
             presenter.menus.rehostPopovers()

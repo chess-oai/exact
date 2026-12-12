@@ -23,13 +23,15 @@ extension ExactSession {
 
     /// The device's posture and the viewport segments a fold makes (LLP 1078 D4, D5): the view's reading,
     /// kept for the agent's `layout.env` and told to the kernel and the runner in one batch.
-    /// Returns the batch's error, when the runtime refused the grid; the fold is kept only when it took it.
+    /// Returns a reason when the runtime did not take the grid (error, refusal, hold, busy, or unbooted);
+    /// the fold is kept only when it took it.
     @discardableResult func segments(_ fold: ViewportFold) -> String? {
-        guard booted, state != .destroyed else { return nil }
+        guard booted, state != .destroyed else { return state == .destroyed ? "destroyed" : "not booted" }
         let batch = runtime.segments(fold)
-        if batch.error == nil { presenter.fold = fold }
+        let accepted = !batch.refused && !batch.held && !batch.busy && batch.error == nil
+        if accepted { presenter.fold = fold }
         apply(batch)
-        return batch.error
+        return accepted ? nil : (batch.error ?? (batch.held ? "held" : "refused"))
     }
     /// The preference bits the runtime lays out with: the system's (or the
     /// scene's) appearance and the view's, with a display-mode override.

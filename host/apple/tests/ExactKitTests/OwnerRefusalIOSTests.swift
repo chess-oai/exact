@@ -129,5 +129,106 @@ final class OwnerRefusalIOSTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(session.committedViewportSize).width, halfFrame.width, accuracy: 0.5,
                        "rolled-back lastSize allows the next layout pass to report the half width")
     }
+
+    /// A view/segments call held by the runtime (`batch.held == true`, `batch.error == nil`) must not
+    /// advance `presenter.fold`, and a refused `fitSession` must roll back `fittedSize` so
+    /// `fitAheadOfLayout()` (e.g. after `sizeTransitionBegins` or trait changes) retries the resize.
+    func testRefusedFitRollsBackFittedSizeAndHeldCallsLeaveFoldUnchanged() throws {
+        final class HoldOnLayoutView: UIView {
+            var onLayout: (() -> Void)?
+            override func layoutSubviews() {
+                super.layoutSubviews()
+                if let fire = onLayout {
+                    onLayout = nil
+                    fire()
+                }
+            }
+        }
+
+        let session = try fixture()
+        defer {
+            session.runtime.held = false
+            _ = session.runtime.takeHeldCalls()
+        }
+        let view = try XCTUnwrap(sessionView)
+        let owner = try XCTUnwrap(session.presenter.navigation.primaryOwner)
+
+        // 1. Held `session.view(_:fold:)`, `session.segments(_:)`, and `ExactView.prefer(_:)` carry
+        // `batch.error == nil` yet must leave `presenter.fold` and `agentFold` unchanged.
+        let folded = ViewportFold(
+            posture: "folded",
+            cols: 2,
+            rows: 1,
+            rects: [
+                CGRect(x: 0, y: 0, width: 200, height: 800),
+                CGRect(x: 202, y: 0, width: 200, height: 800),
+            ]
+        )
+        XCTAssertEqual(session.presenter.fold, .flat)
+        session.runtime.held = true
+        var heldViewChange = Runtime.ViewChange()
+        heldViewChange.size = CGSize(width: 402, height: 800)
+        XCTAssertTrue(session.view(heldViewChange, fold: folded), "held runtime refuses session.view")
+        XCTAssertEqual(session.presenter.fold, .flat, "held session.view must not advance presenter.fold")
+
+        XCTAssertNotNil(session.segments(folded), "held session.segments reports refusal")
+        XCTAssertEqual(session.presenter.fold, .flat, "held session.segments must not advance presenter.fold")
+
+        XCTAssertNotNil(view.prefer(folded), "held ExactView.prefer reports refusal")
+        XCTAssertNil(view.agentFold, "held ExactView.prefer rolls back agentFold")
+        XCTAssertEqual(session.presenter.fold, .flat, "held ExactView.prefer leaves presenter.fold unchanged")
+        session.runtime.held = false
+        _ = session.runtime.takeHeldCalls()
+
+        // 2. When `fitSession` reaches `session.segments` and that call is held, `lastFold` must not
+        // advance so the next layout retries and updates `presenter.fold`.
+        XCTAssertNil(view.prefer(folded))
+        XCTAssertEqual(session.presenter.fold, folded)
+        session.presenter.hasFold = true
+        defer { session.presenter.hasFold = false }
+        var armedHold = false
+        session.onApplyForTests = { _ in
+            if !armedHold {
+                armedHold = true
+                session.runtime.held = true
+            }
+        }
+        defer { session.onApplyForTests = nil }
+        let slightlyNarrower = CGRect(x: 0, y: 0, width: view.bounds.width - 2, height: view.bounds.height)
+        view.frame = slightlyNarrower
+        view.layoutIfNeeded()
+        XCTAssertTrue(armedHold, "session.view apply fired and held the runtime before session.segments")
+        XCTAssertEqual(session.presenter.fold, folded, "held fitSession segments leaves presenter.fold at folded")
+        session.onApplyForTests = nil
+        session.runtime.held = false
+        _ = session.runtime.takeHeldCalls()
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        XCTAssertEqual(session.presenter.fold, .flat, "unadvanced lastFold allows the next layout to commit .flat")
+
+        // 3. When `fitSession` reaches `session.view` and is refused, `fittedSize` must stay uncommitted so
+        // `fitAheadOfLayout()` still sees `bounds.size != fittedSize` and commits the resize once unheld.
+        let fullWidth = view.bounds.width
+        let halfFrame = CGRect(x: 0, y: 0, width: floor(fullWidth / 2), height: view.bounds.height)
+        let probe = HoldOnLayoutView(frame: owner.view.bounds)
+        probe.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        owner.view.addSubview(probe)
+        defer { probe.removeFromSuperview() }
+        probe.onLayout = { session.runtime.held = true }
+
+        view.frame = halfFrame
+        view.layoutIfNeeded()
+        XCTAssertTrue(session.runtime.held, "probe layout held the runtime during fitSession")
+        XCTAssertEqual(try XCTUnwrap(session.committedViewportSize).width, fullWidth, accuracy: 0.5,
+                       "refused fitSession must not commit the half width")
+
+        session.runtime.held = false
+        _ = session.runtime.takeHeldCalls()
+
+        // `tintColorDidChange()` calls `fitAheadOfLayout()`, which gates on `bounds.size != fittedSize`.
+        view.tintColorDidChange()
+        XCTAssertEqual(try XCTUnwrap(session.committedViewportSize).width, halfFrame.width, accuracy: 0.5,
+                       "uncommitted fittedSize allows fitAheadOfLayout() to commit the half width")
+    }
 }
 #endif
