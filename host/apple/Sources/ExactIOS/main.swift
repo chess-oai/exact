@@ -164,6 +164,13 @@ final class Controller: UIViewController {
     // tvOS has no pointer lock, nor a status bar.
     #if !os(tvOS)
     override var prefersPointerLocked: Bool { ExactPointerLock.preferred }
+    // Let UIKit follow the selected tab and visible route through the app’s root controller (LLP 1123 D4)
+    @available(iOS 27.1, *)
+    override var childForPreferredVerticalBarBehavior: UIViewController? {
+        guard let navigation = session?.presenter.navigation else { return nil }
+        let owner = navigation.primaryOwner ?? navigation.bootHolder
+        return owner?.parent === self ? owner : nil
+    }
     /// The style and hiding the app declared (LLP 1105 D6); `onStatusBarStyle` says when.
     override var preferredStatusBarStyle: UIStatusBarStyle { exactView.statusBarStyle }
     override var prefersStatusBarHidden: Bool { exactView.systemBarsHidden }

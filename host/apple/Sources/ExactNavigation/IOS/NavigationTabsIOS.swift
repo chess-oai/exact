@@ -426,6 +426,12 @@ extension NavigationHost {
             if abortIfStale() { return }
         }
         holder.didMove(toParent: parent)
+        #if os(iOS)
+        // UIKit can ask the parent for its vertical bar preference before the tabs are attached
+        if #available(iOS 27.1, *) {
+            parent.setNeedsUpdateOfVerticalBarConfiguration()
+        }
+        #endif
         if isAppContainer {
             let items = offeredStacks.compactMap(\.tabBarItem)
             if !stale() {
