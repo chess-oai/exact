@@ -114,7 +114,7 @@ final class HostedItemView: UIView {
     /// Returns whether the size and hidden state changed.
     func refit() -> (sized: Bool, hiddenChanged: Bool) {
         let hiddenChanged = syncHidden()
-        let laid = CGSize(width: max(0, node.frame.maxX), height: max(0, node.frame.maxY))
+        let laid = CGSize(width: max(0, node.placedFrame.maxX), height: max(0, node.placedFrame.maxY))
         guard laid != size else { return (false, hiddenChanged) }
         size = laid
         // An element that loses its size leaves the bar at the size it had.

@@ -25,7 +25,7 @@ extension NavigationHost {
         var room: CGFloat = 0
         if case .room(let asked)? = covers[list.id] {
             // Until the layout has the room asked for, the rows' boxes are an older layout's: keep asking for it
-            guard abs(list.bounds.height - asked) < 0.5 else { return asked }
+            guard abs(list.laidOutBox.height - asked) < 0.5 else { return asked }
             room = asked
         }
         return min(held, max(0, room + end - (view.bounds.maxY - held)))
