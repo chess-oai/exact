@@ -55,29 +55,29 @@ function tabStops(root) {
 /** An arrow, Home or End among a tablist's tabs or a menu's items moves the focus; whether it did. */
 function roveArrow(root, event) {
   const el = event.target, key = event.key, within = el?.closest?.(ROVES);
-  if (!el || !(root.contains(el) || el === document.body)) return false;
+  if (!/^(Arrow(Up|Down|Left|Right)|Home|End)$/.test(key) || !el || !(root.contains(el) || el === document.body)) return false;
   const top = /^(Arrow(Up|Down)|Home|End)$/.test(key) && !el?.matches?.("input, textarea, select, [contenteditable]") ? topMenu(root) : null;
   const open = top && (top.contains(el) ? top.hasAttribute("data-exact-quiet") : within ? within.matches(MENUS) : /^Arrow/.test(key)) ? top : null; // in it with no highlight yet (menu-rows.js), or into it from a menu beneath it or by an arrow from outside
   const group = open ?? within;
   if (!group || !root.contains(group)) return false;
-  // An arrow steps from the focused member whatever its state; Home and End go to the first and last usable one, as
-  // Down and Up do into a menu.
-  const menu = group.matches(MENUS), all = roversOf(group), usable = all.filter(item => radioUsable(item) && (!menu || menuRowFocusable(item))), live = all.filter(item => item === el || usable.includes(item));
+  const menu = group.matches(MENUS), all = roversOf(group);
   if (!open && !all.includes(el)) return false;
   const vertical = menu || group.getAttribute("aria-orientation") === "vertical" || group.hasAttribute("data-exact-sidebar-tabs"), rtl = getComputedStyle(group).direction === "rtl";
   const step = (vertical ? { ArrowDown: 1, ArrowUp: -1 } : { ArrowRight: rtl ? -1 : 1, ArrowLeft: rtl ? 1 : -1 })[key];
-  const next = open ? usable.at(key === "ArrowDown" || key === "Home" ? 0 : -1) : step ? live[(live.indexOf(el) + step + live.length) % live.length] : key === "Home" ? usable[0] ?? el : key === "End" ? usable.at(-1) ?? el : null;
+  // Only a relative step starts from the focused member even if disabled.
+  const live = all.filter(item => step && !open && item === el || radioUsable(item) && (!menu || menuRowFocusable(item)));
+  const next = open ? live.at(key === "ArrowDown" || key === "Home" ? 0 : -1) : step ? live[(live.indexOf(el) + step + live.length) % live.length] : key === "Home" ? live[0] ?? el : key === "End" ? live.at(-1) ?? el : null;
+  return focusRover(event, next, menu && group, all);
+}
+function focusRover(event, next, menu, all) {
   if (!next) return false;
   event.preventDefault();
-  if (next !== el) { if (!menu) rove(all, next); next.focus(); }
-  if (menu && document.activeElement === next) group.removeAttribute("data-exact-quiet");
+  if (!all || next !== event.target) { if (!menu) rove(all, next); next.focus(); }
+  if (menu && document.activeElement === next) menu.removeAttribute("data-exact-quiet");
   return true;
 }
-/** A printable key in a menu moves the focus to the next of its items whose label starts with what was typed in the
- * last half second, as the WAI-ARIA menu pattern's type-ahead and the platform's menus give it: the same letter again
- * goes on to the next item it starts, wrapping, past disabled ones. The items are the menu's `menuitem`s, whether the
- * author or the host (menu-rows.js) gave the role. Space starts no search (it presses), and a field in the menu keeps
- * its keys. Whether it moved the focus. */
+/** WAI-ARIA menu type-ahead. Repeat a letter within half a second to cycle, or type more to refine.
+ * Space starts no search (it presses), and fields keep their keys. */
 let typed = "", typedAt = -Infinity, typedMenu = null, typedOpened;
 function typeAhead(root, event) {
   const el = event.target, menu = el?.closest?.('[role="menu"]'), key = event.key;
@@ -85,18 +85,12 @@ function typeAhead(root, event) {
   if (!menu || !root.contains(menu) || [...key].length !== 1 || el.matches("input, textarea, select, [contenteditable]") || fresh && key === " ") { if (fresh && menu) typed = "", typedMenu = null; return false; }
   typed = (fresh ? "" : typed) + key.toLocaleLowerCase();
   typedAt = event.timeStamp; typedMenu = new WeakRef(menu); typedOpened = menu.exactOpened;
-  // One letter, or the same one again, steps on from the focused item; more letters refine the match from it. A menu
-  // with no highlight yet has no item to step from: the search starts at its top, over its usable items.
-  const quiet = menu.hasAttribute("data-exact-quiet"), again = [...typed].every(c => c === typed[0]);
+  const quiet = menu.hasAttribute("data-exact-quiet"), letter = /^(.)\1*$/u.exec(typed)?.[1];
   const items = [...menu.querySelectorAll('[role^="menuitem"]')].filter(item => item.closest('[role="menu"]') === menu && (item === el && !quiet || radioUsable(item) && menuRowFocusable(item)));
-  const prefix = again ? typed[0] : typed, at = quiet ? 0 : items.indexOf(el) + (again ? 1 : 0);
+  const at = quiet ? 0 : items.indexOf(el) + (letter ? 1 : 0);
   const label = item => (item.getAttribute("aria-label") ?? item.textContent).trim().toLocaleLowerCase();
-  const next = [...items.slice(at), ...items.slice(0, at)].find(item => (quiet || !again || item !== el) && label(item).startsWith(prefix));
-  if (!next) return false;
-  event.preventDefault();
-  next.focus();
-  if (document.activeElement === next) menu.removeAttribute("data-exact-quiet");
-  return true;
+  const next = items.slice(at).concat(items.slice(0, at)).find(item => (quiet || !letter || item !== el) && label(item).startsWith(letter ?? typed));
+  return focusRover(event, next, menu);
 }
 /** The draggable element around `target` whose mark decides a drag, an SVG element's mark skipped as drag-out.js skips
  * it, since an engine may ignore it (Firefox does) */

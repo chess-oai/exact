@@ -182,9 +182,7 @@ check('a letter in a menu moves the focus to the item it starts', () => inChrome
     await key(name);
     return evaluate('[document.activeElement.id, consumed, pressed.splice(0).length]');
   };
-  expect(await typed('d')).toEqual(['Data', true, 0]);
-  expect(await typed('d')).toEqual(['Dora', true, 0]);
-  expect(await typed('d')).toEqual(['Data', true, 0]);
+  for (const id of ['Data', 'Dora', 'Data']) expect(await typed('d')).toEqual([id, true, 0]);
   expect(await typed('a', 600)).toEqual(['Ada', true, 0]);
   expect(await typed('D', 600)).toEqual(['Data', true, 0]);
   expect(await typed('o')).toEqual(['Dora', true, 0]);
@@ -224,7 +222,7 @@ check('a letter in a menu moves the focus to the item it starts', () => inChrome
       return m;
     };
     const outer = makeMenu('outer', ['Alpha', 'Bravo']);
-    const sub = makeMenu('sub', ['Apple', 'Banana', 'Cherry']);
+    const sub = makeMenu('sub', ['Apple', 'Banana', 'Cherry', '🍎Red', '🍎Green']);
     outer.exactOpened = 1; sub.exactOpened = 2;
     root.replaceChildren(outer, sub);
     document.getElementById('outer-Alpha').focus();
@@ -242,6 +240,8 @@ check('a letter in a menu moves the focus to the item it starts', () => inChrome
   expect(await typed('b')).toEqual(['sub-Banana', true, 0]);
   await evaluate(`document.getElementById('sub').exactOpened = 3; document.getElementById('sub-Cherry').focus()`);
   expect(await typed('a')).toEqual(['sub-Apple', true, 0]);
+  expect(await typed('🍎', 600)).toEqual(['sub-🍎Red', true, 0]);
+  expect(await typed('🍎')).toEqual(['sub-🍎Green', true, 0]);
 }), 60000);
 
 // #3621: on the web JS target, ArrowDown and ArrowUp on a focused menu button open a closed `role="menu"` popover
