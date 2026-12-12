@@ -6,11 +6,6 @@ globalThis.exact.installListSelection = function ({ root, lists, index, text, ro
   function schedule() {
     if (frame === null && lists.size) frame = requestAnimationFrame(flush);
   }
-  function flush() {
-    frame = null;
-    readSelection();
-  }
-  function sync() { schedule(); }
   let selected = null, lastList = null, applying = false, nativeStamp = [], selectionPending = false;
   const rowSelector = '[data-listitemkey]', paragraphSelector = '[data-exact-text]';
   const style = document.createElement('style');
@@ -142,8 +137,10 @@ globalThis.exact.installListSelection = function ({ root, lists, index, text, ro
     }
     const [lo, hi] = all || compare(a, b) <= 0 ? [a, b] : [b, a], ranges = [];
     const regions = all ? [[0, paragraphs(list)]] : [[-1, fixedChildren(list, false).flatMap(paragraphs)],
-      ...[...list.querySelectorAll(rowSelector)].filter(row => owner(row) === list)
-        .map(row => [Number(row.$listPosition?.[0] ?? row.getAttribute('aria-posinset')) - 1, paragraphs(row)]),
+      ...[...list.querySelectorAll(rowSelector)].flatMap(row => {
+        const i = Number(row.$listPosition?.[0] ?? row.getAttribute('aria-posinset')) - 1;
+        return i >= lo.row && i <= hi.row && owner(row) === list ? [[i, paragraphs(row)]] : [];
+      }),
       [Infinity, fixedChildren(list, true).flatMap(paragraphs)]];
     for (const [ordinal, region] of regions) {
       for (const [i, p] of region.entries()) {
@@ -159,7 +156,8 @@ globalThis.exact.installListSelection = function ({ root, lists, index, text, ro
     }
     if (globalThis.Highlight && CSS.highlights) CSS.highlights.set('exact-list-selection', new Highlight(...ranges));
   }
-  function readSelection() {
+  function flush() {
+    frame = null;
     if (!selectionPending) return;
     // Even reading Selection.anchorNode can flush browser layout. Reconcile
     // only after layout, never inside the batch's write phase.
@@ -194,7 +192,7 @@ globalThis.exact.installListSelection = function ({ root, lists, index, text, ro
     event.clipboardData.setData('text/plain', value); event.preventDefault();
   });
   return {
-    sync,
+    sync: schedule,
     forget(el) { lists.get(el)?.observer?.disconnect(); },
     before() { if (!applying) capture(); applying = true; },
     after() {
