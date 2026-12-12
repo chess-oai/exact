@@ -387,12 +387,23 @@ test('web wasm storage.js bridges readRange, enforces grants and cap before agen
   noStore.dispose();
 });
 
-test('web JS ts-data.js enforces readRange validation, overlay, grants, cap before agent no-store ENOENT, and known folders', async () => {
+function storageRuntime(key = null) {
   const { dir } = runtimeHarness();
   const stub = (file, text) => writeFileSync(resolve(dir, file), text);
   stub('storage-environment.js', readFileSync(resolve(ROOT, 'host/web/storage-environment.js'), 'utf8')
     .replace('export function storageKey(', 'export function _unusedStorageKey(')
-    + '\nexport const storageKey = () => null;\n');
+    + `\nexport const storageKey = () => ${JSON.stringify(key)};\n`);
+  const tsDataSrc = "import './ts-link.js';\n" + runtimeSource('ts-data.js')
+    .replace("'__APP_TS__'", JSON.stringify(resolve(dir, 'app.mjs')))
+    .replace('__AUTH_IMPORT__', '')
+    .replace('__AUTH_INSTALL__', '')
+    .replace("'__FETCH_MODULE__'", "'./ts-fetch.js'");
+  writeFileSync(resolve(dir, 'ts-data.js'), tsDataSrc);
+  return { dir, stub };
+}
+
+test('web JS ts-data.js enforces readRange validation, overlay, grants, cap before agent no-store ENOENT, and known folders', async () => {
+  const { dir, stub } = storageRuntime();
   stub('storage-fs.js', `export * from ${JSON.stringify(resolve(ROOT, 'host/web/storage-fs.js'))};\n`);
   stub('grant-admission.js', `export * from ${JSON.stringify(resolve(ROOT, 'host/web/grant-admission.js'))};\n`);
   stub('admission-data.js', `export const tsGrantSet = ${JSON.stringify(normalized('fs.read app:/data'))};\n`);
@@ -412,12 +423,6 @@ test('web JS ts-data.js enforces readRange validation, overlay, grants, cap befo
       if (op === 'capture') { globalThis.__rangeStorage = storage; return 'captured'; }
       return 'idle';
     }`);
-  const tsDataSrc = "import './ts-link.js';\n" + runtimeSource('ts-data.js')
-    .replace("'__APP_TS__'", JSON.stringify(resolve(dir, 'app.mjs')))
-    .replace('__AUTH_IMPORT__', '')
-    .replace('__AUTH_INSTALL__', '')
-    .replace("'__FETCH_MODULE__'", "'./ts-fetch.js'");
-  writeFileSync(resolve(dir, 'ts-data.js'), tsDataSrc);
 
   const page = globalThis.document;
   globalThis.document = { querySelector: () => null, getElementById: () => ({}) };
@@ -453,11 +458,7 @@ test('web JS ts-data.js enforces readRange validation, overlay, grants, cap befo
 });
 
 test('web JS ts-data.js with empty grants and no scratch store rejects readRange as denied without agent journaling', async () => {
-  const { dir } = runtimeHarness();
-  const stub = (file, text) => writeFileSync(resolve(dir, file), text);
-  stub('storage-environment.js', readFileSync(resolve(ROOT, 'host/web/storage-environment.js'), 'utf8')
-    .replace('export function storageKey(', 'export function _unusedStorageKey(')
-    + '\nexport const storageKey = () => null;\n');
+  const { dir, stub } = storageRuntime();
   stub('grant-admission.js', `export * from ${JSON.stringify(resolve(ROOT, 'host/web/grant-admission.js'))};\n`);
   stub('admission.js', `export { hasGrant, coversPath } from './grant-admission.js';
     export const createSecretFacade = () => ({ read: false });
@@ -474,12 +475,6 @@ test('web JS ts-data.js with empty grants and no scratch store rejects readRange
       if (op === 'unknown') return storage.fs.readRange('app:/unknown/game.zip', 0, 1).then(() => 'ok', e => e.kind + ':' + e.code);
       return 'idle';
     }`);
-  const tsDataSrc = "import './ts-link.js';\n" + runtimeSource('ts-data.js')
-    .replace("'__APP_TS__'", JSON.stringify(resolve(dir, 'app.mjs')))
-    .replace('__AUTH_IMPORT__', '')
-    .replace('__AUTH_INSTALL__', '')
-    .replace("'__FETCH_MODULE__'", "'./ts-fetch.js'");
-  writeFileSync(resolve(dir, 'ts-data.js'), tsDataSrc);
 
   const page = globalThis.document;
   globalThis.document = { querySelector: () => null, getElementById: () => ({}) };
@@ -525,14 +520,11 @@ test('web wasm storage.js with empty grants rejects readRange as denied before v
 });
 
 test('web JS ts-data.js forwards readRange, snapshots expect at call time, preserves ECHANGED, and guards SSR', async () => {
-  const { dir } = runtimeHarness();
-  const stub = (file, text) => writeFileSync(resolve(dir, file), text);
-  stub('storage-environment.js', readFileSync(resolve(ROOT, 'host/web/storage-environment.js'), 'utf8')
-    .replace('export function storageKey(', 'export function _unusedStorageKey(')
-    + "\nexport const storageKey = () => 'test.js.live';\n");
+  const { dir, stub } = storageRuntime('test.js.live');
   stub('grant-admission.js', `export * from ${JSON.stringify(resolve(ROOT, 'host/web/grant-admission.js'))};\n`);
-  stub('admission-data.js', `export const tsGrantSet = ${JSON.stringify(normalized('fs.read app:/data'))};\n`);
+  stub('admission-data.js', `export const tsGrantSet = ${JSON.stringify(normalized('fs.read app:/data\nfs.write app:/data'))};\n`);
   stub('storage-fs.js', `export const createFileSystem = () => ({
+    writeFile: async (_, data) => [data.buffer.byteLength, ...data],
     readRange: async (path, position, length, options) => {
       if (options?.expect && options.expect.size !== 10)
         throw Object.assign(new Error('filesystem: ECHANGED: ' + path), { kind: 'Unavailable', code: 'ECHANGED' });
@@ -587,12 +579,6 @@ test('web JS ts-data.js forwards readRange, snapshots expect at call time, prese
       if (op === 'capture') { globalThis.__liveStorage = storage; return 'captured'; }
       return 'idle';
     }`);
-  const tsDataSrc = "import './ts-link.js';\n" + runtimeSource('ts-data.js')
-    .replace("'__APP_TS__'", JSON.stringify(resolve(dir, 'app.mjs')))
-    .replace('__AUTH_IMPORT__', '')
-    .replace('__AUTH_INSTALL__', '')
-    .replace("'__FETCH_MODULE__'", "'./ts-fetch.js'");
-  writeFileSync(resolve(dir, 'ts-data.js'), tsDataSrc);
 
   const page = globalThis.document;
   globalThis.document = { querySelector: () => null, getElementById: () => ({}) };
@@ -612,6 +598,10 @@ test('web JS ts-data.js forwards readRange, snapshots expect at call time, prese
     // Stream mapper parity with native Hermes: bad args reject TypeError with no journal line;
     // valid args reject Unavailable and journal storage refused.
     expect(await ask('capture')).toBe('captured');
+    const bytes = new Uint8Array([0, 1, 2, 3]);
+    const written = globalThis.__liveStorage.fs.writeFile('app:/data/x', bytes.subarray(1, 3));
+    bytes.fill(9);
+    expect(await written).toEqual([2, 1, 2]);
     const beforeMapper = rt.journal.length;
     answering.mapperCall = { settled: true };
     try {
