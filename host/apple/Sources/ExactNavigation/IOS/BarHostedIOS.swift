@@ -367,6 +367,7 @@ final class BarHosted: LiftedNodes {
             guard current() else { return false }
             if #available(iOS 26.0, *) {
                 entry.item.hidesSharedBackground = false
+                entry.item.sharesBackground = true
                 guard current() else { return false }
             }
             let press = entry.press ?? BarPress(i.id, navigation)
@@ -393,9 +394,13 @@ final class BarHosted: LiftedNodes {
         }
         detachHostedSpringLoad(i.id)
         // A readout presses nothing: it is content on the bar, with no glass
-        // (D4); a material it writes is its own.
+        // (D4); a material it writes is its own. It also takes no part in the
+        // bar's shared background: an item that shares one still draws it
+        // while the item enters or leaves the bar, the square flash behind a
+        // readout with none.
         if #available(iOS 26.0, *) {
             entry.item.hidesSharedBackground = true
+            entry.item.sharesBackground = false
             guard current() else { return false }
         }
         name(i.id)
