@@ -248,7 +248,8 @@ test('SizeIndex recalls positive measured heights for keys that leave and return
     // Slide off k0..k2, invalidateAll (as update_data does), and change gap only (8 -> 12).
     ix.replace(['k3', 'k4']);
     ix.invalidateAll();
-    ix.resize(44, 12, new Set());
+    ix.spread(0, 1, 10); // Keep the extra space on the unmeasured row through a gap change.
+    ix.resize(44, 12, null);
     ix.replace(['k0', 'k1', 'k2', 'k3']);
     const afterReturn = {
       h0: ix.h[0], h1: ix.h[1], h2: ix.h[2], h3: ix.h[3],
@@ -268,7 +269,7 @@ test('SizeIndex recalls positive measured heights for keys that leave and return
     return { afterReturn, afterReEvict, afterEstResize };
   })()`);
   expect(result.afterReturn).toEqual({
-    h0: 112, h1: 44, h2: 72, h3: 44,
+    h0: 112, h1: 44, h2: 72, h3: 54,
     measured0: false, guess0: true, staleRejected: false,
   });
   expect(result.afterReEvict).toBe(112);

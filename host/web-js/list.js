@@ -131,13 +131,11 @@ class SizeIndex {
   // Each row's height counts the list's gap after it (index.rs `total_height`).
   get dataExtent() { return this.h.length ? Math.max(0, this.t.sums[1] - this.gap) : this.t.sums[1]; }
   get total() { return this.fixed[0] + this.dataExtent + this.fixed[1]; }
-  /** A new estimate (the gap after a row included) and gap: `kept` and measured/recalled rows keep their sizes
+  /** A new estimate (the gap after a row included) and gap: `kept` (null for all) and measured/recalled rows keep their sizes
    * (adjusted for gap); only unmeasured rows take the estimate. Recalled heights survive estimate changes. */
   resize(est, gap, kept) {
-    const keep = i => kept.has(i) || this.known[i];
+    const keep = i => kept === null || this.known[i] || kept.has(i);
     this.h = this.h.map((h, i) => keep(i) ? (h > 0 ? Math.max(gap, h - this.gap + gap) : 0) : est);
-    this.me = this.me.map((m, i) => keep(i) ? m : 0);
-    this.guess = this.guess.map((g, i) => keep(i) ? g : true); this.known = this.known.map((k, i) => keep(i) ? k : false);
     this.t = tree(this.h, this.me); this.est = est; this.gap = gap;
   }
   // Sufficient bound: every candidate leaf and padding <= H. B >= 1 is
@@ -505,7 +503,7 @@ class Collection {
     if (estimate === this.estimate && gap === this.gap) return;
     if (this.preview) this.endPreview();
     const anchor = this.anchor(), total = this.index.total, correction = this.correction;
-    const kept = new Set(estimate === this.estimate ? this.index.h.keys() : this.mounted.map(m => m.position));
+    const kept = estimate === this.estimate ? null : new Set(this.mounted.map(m => m.position));
     this.index.resize(estimate + gap, gap, kept);
     Object.assign(this, { estimate, gap, est: estimate + gap });
     if (this.portUnknown) this.correction = null; else this.restore(anchor);
