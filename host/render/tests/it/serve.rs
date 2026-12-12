@@ -1,6 +1,5 @@
-//! The server (LLP 1048.000 D10, D11) over a small dist: each route's
-//! policy, the statuses and headers of the HTTP contract, its files, and a
-//! full queue.
+//! Server tests (LLP 1048.000 D10, D11) for route policies, HTTP status
+//! and headers, static files and a full queue.
 
 use exact_plan::Value;
 use exact_render::{Serve, Server};
@@ -13,6 +12,7 @@ use std::time::Duration;
 
 mod crawl;
 mod generations;
+mod stale;
 
 const SRC: &str = r#"
 routes nav
@@ -95,7 +95,7 @@ impl DataSource for Posts {
                 "Read {}",
                 CACHE_READS.fetch_add(1, Ordering::SeqCst) + 1
             )))),
-            ("post", id) => Ok(Answer::Now(post(&format!("Post {id}")))),
+            ("post", id) => stale::answer(id),
             (other, _) => Err(DataError::UnknownSource(other.into())),
         }
     }
