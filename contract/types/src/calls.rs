@@ -356,14 +356,16 @@ pub(super) fn check(
     Ok(())
 }
 
-/// Whether this action can refine a callee, following the same statement
-/// positions as `each_call`, never a call's body (the callee's own).
-fn has_call(body: &[Stmt]) -> bool {
+/// Search an action's own statements, skipping inlined call bodies. Each
+/// callee is checked separately with its own parameters in scope.
+pub(super) fn any_statement(body: &[Stmt], test: impl Fn(&Stmt) -> bool) -> bool {
     let mut stack = vec![body];
     while let Some(stmts) = stack.pop() {
         for stmt in stmts {
+            if test(stmt) {
+                return true;
+            }
             match stmt {
-                Stmt::Call { .. } => return true,
                 Stmt::If {
                     then, otherwise, ..
                 } => {
@@ -382,12 +384,7 @@ fn has_call(body: &[Stmt]) -> bool {
                         stack.push(&some.1);
                     }
                 }
-                Stmt::Let { .. }
-                | Stmt::Assign { .. }
-                | Stmt::Forget { .. }
-                | Stmt::Command { .. }
-                | Stmt::Send { .. }
-                | Stmt::Refresh { .. } => {}
+                _ => {}
             }
         }
     }
@@ -454,16 +451,20 @@ fn each_call<'b>(
 /// callee its type, as a handler's arguments do (D8): `action move(dr, dc)`
 /// called only as `move(1, 0)`. Once, in declaration order; a type learned
 /// later does not flow back (LLP 1088 §9.2).
-pub(super) fn refine(c: &Component, ct: &mut ComponentTypes, types: &Types) {
+pub(super) fn refine(
+    c: &Component,
+    ct: &mut ComponentTypes,
+    types: &Types,
+    names: &crate::actions::Names<'_>,
+) {
     let shapes = &types.shapes;
-    let names = crate::actions::Names::new(c);
     // One declarations scope for every caller, its callees' types refreshed
     // as calls refine them: building it again for each caller is quadratic
     // in a large root.
     let mut declarations = types.component_scope(c, ct);
     let first_action = declarations.frames[0].names.len() - c.actions.len();
     for ai in 0..c.actions.len() {
-        if !has_call(&c.actions[ai].body) {
+        if !any_statement(&c.actions[ai].body, |s| matches!(s, Stmt::Call { .. })) {
             continue;
         }
         #[cfg(test)]

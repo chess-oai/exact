@@ -355,38 +355,81 @@ pub(super) fn check_shape_cycles(file: &File, shapes: &Shapes) -> Result<(), Typ
     Ok(())
 }
 
-/// The lexical scope at each expanded region arm, by tag and arm, whose
-/// subject types now, and whether every region's subject typed. A region
-/// over a list a later write completes (`state items = []`) is skipped,
-/// with all it holds: the view check refuses a list that never types
-/// (@ref LLP 1088 D6's two repros, without its fixed point).
-pub(super) fn owner_scopes(
+/// Keep only the paths to the requested arms. A child in one list should
+/// not require inferring the subjects of every other list in the view.
+fn owner_scopes(
     c: &Component,
     ct: &ComponentTypes,
     types: &Types,
+    owners: &[Owner],
 ) -> (BTreeMap<(u32, u8), Scope>, bool) {
+    fn region(node: &Node) -> Option<u32> {
+        match node {
+            Node::When { tag, .. } | Node::Each { tag, .. } | Node::Match { tag, .. } => Some(*tag),
+            _ => None,
+        }
+    }
+
+    let mut needed = std::collections::HashSet::new();
+    for owner in owners {
+        if let Owner::Arm { tag, .. } = *owner {
+            needed.insert(tag);
+        }
+    }
     let mut scopes = BTreeMap::new();
-    let complete = collect_owner_scopes(
-        &c.view,
-        &types.component_scope(c, ct),
-        &types.shapes,
-        &mut scopes,
-    );
+    if needed.is_empty() {
+        return (scopes, true);
+    }
+    // Expanded tags are unique. On leaving a region, all its descendants
+    // have already marked the regions they need.
+    for (node, parent, entering) in Node::walk_events_with(&c.view, None, |node, parent| {
+        [Some(region(node).or(*parent)); 2]
+    }) {
+        if let (false, Some(tag), Some(parent)) = (entering, region(node), parent) {
+            if needed.contains(&tag) {
+                needed.insert(parent);
+            }
+        }
+    }
+
+    let root = std::sync::Arc::new(types.component_scope(c, ct));
+    let mut complete = true;
+    Node::walk_with(&c.view, root, |node, scope| {
+        let Some(tag) = region(node) else {
+            return [Some(scope.clone()), None];
+        };
+        if !needed.contains(&tag) {
+            return [None, None];
+        }
+        // An if binds no name. A match whose subject has not typed
+        // skips both arms until the next pass (LLP 1088 D6).
+        let arms = if matches!(node, Node::When { .. }) {
+            [Some(scope.clone()), Some(scope.clone())]
+        } else {
+            crate::view_frames(node, scope, &types.shapes)
+        };
+        if arms[0].is_none() {
+            complete = false;
+            return [None, None];
+        }
+        for (arm, inner) in arms.iter().enumerate() {
+            if let Some(inner) = inner {
+                scopes.insert((tag, arm as u8), (**inner).clone());
+            }
+        }
+        arms
+    })
+    .for_each(drop);
     (scopes, complete)
 }
 
-/// The scopes of the arms a child's lifted requests are owned by, which
-/// read their arguments and gates there (LLP 1035.005.004 D1).
 pub(super) fn owned_scopes(
     c: &Component,
     ct: &ComponentTypes,
     types: &Types,
     owners: &[Owner],
 ) -> BTreeMap<(u32, u8), Scope> {
-    if !owners.iter().any(|o| matches!(o, Owner::Arm { .. })) {
-        return BTreeMap::new();
-    }
-    owner_scopes(c, ct, types).0
+    owner_scopes(c, ct, types, owners).0
 }
 
 /// Infer each lifted child state's initializer where its instance is
@@ -405,7 +448,7 @@ pub(super) fn infer_owned_state_initializers(
     if owners.iter().all(|o| *o == Owner::Root) {
         return Ok(());
     }
-    let (scopes, complete) = owner_scopes(c, ct, types);
+    let (scopes, complete) = owner_scopes(c, ct, types, owners);
     let mut names: Vec<(String, Ref, Ty)> = c
         .props
         .iter()
@@ -481,72 +524,6 @@ pub(super) fn infer_owned_state_initializers(
         );
     }
     Ok(())
-}
-
-fn collect_owner_scopes(
-    nodes: &[Node],
-    scope: &Scope,
-    shapes: &Shapes,
-    scopes: &mut BTreeMap<(u32, u8), Scope>,
-) -> bool {
-    let mut complete = true;
-    for node in nodes {
-        match node {
-            Node::Element { children, .. } | Node::Use { children, .. } => {
-                complete &= collect_owner_scopes(children, scope, shapes, scopes);
-            }
-            Node::Children { .. } => {}
-            Node::When {
-                tag,
-                then,
-                otherwise,
-                ..
-            } => {
-                scopes.insert((*tag, 0), scope.clone());
-                scopes.insert((*tag, 1), scope.clone());
-                complete &= collect_owner_scopes(then, scope, shapes, scopes);
-                complete &= collect_owner_scopes(otherwise, scope, shapes, scopes);
-            }
-            Node::Each {
-                tag,
-                var,
-                index,
-                list,
-                body,
-                ..
-            } => {
-                let Ok(Ty::List(item)) = infer(list, scope, shapes) else {
-                    complete = false;
-                    continue;
-                };
-                let mut inner = scope.clone();
-                inner.push_each(var, index.as_deref(), *item);
-                scopes.insert((*tag, 0), inner.clone());
-                complete &= collect_owner_scopes(body, &inner, shapes, scopes);
-            }
-            Node::Match {
-                tag,
-                subject,
-                some,
-                none,
-                ..
-            } => {
-                let Ok(Ty::Option(item)) = infer(subject, scope, shapes) else {
-                    complete = false;
-                    continue;
-                };
-                let mut inner = scope.clone();
-                inner.push_region(Some((some.0.clone(), Ref::Bound(0), *item)));
-                scopes.insert((*tag, 0), inner.clone());
-                complete &= collect_owner_scopes(&some.1, &inner, shapes, scopes);
-                let mut none_scope = scope.clone();
-                none_scope.push_region(None);
-                scopes.insert((*tag, 1), none_scope.clone());
-                complete &= collect_owner_scopes(none, &none_scope, shapes, scopes);
-            }
-        }
-    }
-    complete
 }
 
 /// `share(title=, text=, url=, files=)` (LLP 1069.003 D1; LLP 1125 D12):

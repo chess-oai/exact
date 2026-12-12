@@ -492,6 +492,32 @@ fn a_refused_build_types_the_roots_uses_with_one_scope() {
 }
 
 #[test]
+fn a_refused_build_rechecks_only_readers_of_changed_derives() {
+    let mut source = String::from("component App\n");
+    for i in (1..128).rev() {
+        source.push_str(&format!("  derive d{i} = d{}\n", i - 1));
+    }
+    source.push_str("  derive d0 = 1\n  view\n    Child(label=d127)\n");
+    source.push_str("component Child\n  props\n    label: string\n  view\n    text label\n");
+    let file = contract_syntax::parse(&source).unwrap();
+    crate::INFER_CALLS.set(0);
+    let Err(errors) = crate::check_all(&file, false, |_| false, None) else {
+        panic!("expected a mistyped argument");
+    };
+    assert_eq!(errors[0].id, "type-prop", "{errors:?}");
+    let calls = crate::INFER_CALLS.get();
+    assert!(calls < 32 * 128, "{calls} inferences for 128 derives");
+}
+
+#[test]
+fn provisional_readers_follow_the_first_of_duplicate_declarations() {
+    let source = "component App\n  derive b = a\n  derive a = 1\n  derive a = missing\n  view\n    Child(label=b)\ncomponent Child\n  props\n    label: string\n  view\n    text label\n";
+    let file = contract_syntax::parse(source).unwrap();
+    let error = crate::check(&file, |_| false).err().unwrap();
+    assert_eq!(error.id, "type-prop", "{error:?}");
+}
+
+#[test]
 fn provisional_scope_types_a_resource_over_a_list_as_a_list() {
     // A refused build checks root call sites against `provisional_scope`: a root
     // resource declared `for` over a list has type `T[]`, never `T`, so a bogus
@@ -1062,4 +1088,39 @@ component Child
         .unwrap_or_else(|| panic!("expected type-cannot-infer: {:?}", sink.errors));
     assert!(infer_err.message.contains("`empty`"), "{infer_err:?}");
     assert!(!infer_err.message.contains("empty#"), "{infer_err:?}");
+}
+
+#[test]
+fn lifted_state_only_needs_the_regions_on_its_path() {
+    let src = r#"component App
+  state titles = ["first"]
+  view
+    column
+      for other in titles key=other
+        text other
+      for title in titles key=title
+        if title != ""
+          match some(title)
+            case some(label)
+              Card(value=label)
+            case none
+              Card(value=title)
+component Card
+  props
+    value: string
+  state copy = value
+  view
+    text copy
+"#;
+    let file = contract_syntax::parse(src).unwrap();
+    let checked = crate::check(&file, |_| false).unwrap();
+    let ct = &checked.types.components[0];
+    assert_eq!(ct.slots[1..], [Ty::String, Ty::String]);
+    let scopes = crate::checks::owned_scopes(
+        &checked.expanded.root,
+        ct,
+        &checked.types,
+        &checked.expanded.owners,
+    );
+    assert_eq!(scopes.len(), 5, "the other list has no lifted state");
 }

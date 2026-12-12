@@ -93,7 +93,7 @@ pub(super) fn recheck_initializers(
     if ct.slots == owned_slots {
         return;
     }
-    let (scopes, _) = crate::checks::owner_scopes(c, ct, types);
+    let scopes = crate::checks::owned_scopes(c, ct, types, owners);
     let mut names: Vec<(String, Ref, Ty)> = c
         .props
         .iter()

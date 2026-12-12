@@ -360,7 +360,7 @@ pub(crate) fn check_component(
         let init_changed = states::settle_root_initializers(c, &mut ct, types, &root_init_ok);
         derives.settle(c, &mut ct, types);
         let writes_changed =
-            !ct.slots.iter().all(Ty::is_complete) && probe_writes(c, &mut ct, types);
+            !ct.slots.iter().all(Ty::is_complete) && names.probe_writes(&mut ct, types);
         if !init_changed && !writes_changed {
             break;
         }
@@ -418,7 +418,7 @@ pub(crate) fn check_component(
     ));
     refine_params_from_captures(c, expansion, &scope, &names, &bound_view, &mut ct, types);
     // Then the calls in action bodies (LLP 1089 D8), before any body is checked.
-    crate::calls::refine(c, &mut ct, types);
+    crate::calls::refine(c, &mut ct, types, &names);
     share_captures(c, &mut ct);
     subtree::apply_inferred(c, &mut ct, inferred_params);
     // A handler whose payload does not fit its action, which it left with
@@ -436,7 +436,7 @@ pub(crate) fn check_component(
         let init_changed = states::settle_root_initializers(c, &mut ct, types, &root_init_ok);
         derives.settle(c, &mut ct, types);
         let writes_changed =
-            !ct.slots.iter().all(Ty::is_complete) && probe_writes(c, &mut ct, types);
+            !ct.slots.iter().all(Ty::is_complete) && names.probe_writes(&mut ct, types);
         if !init_changed && !writes_changed {
             break;
         }
@@ -460,25 +460,7 @@ pub(crate) fn check_component(
             .collect(),
         component_params: &expansion.component_params,
     };
-    for (ai, a) in c.actions.iter().enumerate() {
-        scope.push(
-            a.params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    (
-                        p.name.clone(),
-                        Ref::Param(i as u32),
-                        ct.actions[ai][i].clone(),
-                    )
-                })
-                .collect(),
-        );
-        scope.enter_action();
-        let written = crate::actions::check_body(a, &scope, &names, &mut ct, shapes, &calls, sink);
-        scope.pop();
-        scope.retype_written(c, &ct, &written);
-    }
+    names.check_actions(&mut scope, &mut ct, shapes, Some(&calls), sink);
     // Keep initializer and derive causes before errors from resources and actions that read them.
     let later_errors = sink.errors.split_off(after_derives);
     states::recheck_initializers(
@@ -674,7 +656,7 @@ impl Scope {
     // assigns (`written`). Refresh those between bodies, where a fresh
     // component scope would have observed the preceding writes; every other
     // slot's type is still the one this scope holds.
-    fn retype_written(&mut self, c: &Component, ct: &ComponentTypes, written: &[usize]) {
+    pub(super) fn retype_written(&mut self, c: &Component, ct: &ComponentTypes, written: &[usize]) {
         let first = c.props.len() + c.injects.len();
         for &i in written {
             if self.frames[0].names[first + i].2 != ct.slots[i] {
@@ -880,46 +862,6 @@ pub(crate) fn handler_attr(name: &str) -> bool {
             | "resize"
             | "intersect"
     )
-}
-
-/// Check every action body against a copy of the types, its findings
-/// dropped, and keep only what its writes say about the slots; whether a
-/// slot changed. The bodies are checked for real once everything is typed.
-fn probe_writes(c: &Component, ct: &mut ComponentTypes, types: &Types) -> bool {
-    let mut probe = ct.clone();
-    let mut scratch = Sink::default();
-    let mut scope = types.component_scope(c, &probe);
-    let names = crate::actions::Names::new(c);
-    for (ai, a) in c.actions.iter().enumerate() {
-        scope.push(
-            a.params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    (
-                        p.name.clone(),
-                        Ref::Param(i as u32),
-                        probe.actions[ai][i].clone(),
-                    )
-                })
-                .collect(),
-        );
-        scope.enter_action();
-        let written = crate::actions::check_body(
-            a,
-            &scope,
-            &names,
-            &mut probe,
-            &types.shapes,
-            &Default::default(),
-            &mut scratch,
-        );
-        scope.pop();
-        scope.retype_written(c, &probe, &written);
-    }
-    let changed = probe.slots != ct.slots;
-    ct.slots = probe.slots;
-    changed
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -156,19 +156,35 @@ fn provisional_scope(c: &Component, types: &Types, routes: bool) -> Scope {
         scope.retype(first + i, ct.slots[i].clone());
     }
     let first = first + c.states.len();
-    for _ in 0..c.derives.len() + 1 {
-        let derives: Vec<Ty> = c
-            .derives
-            .iter()
-            .map(|d| infer(&d.expr, &scope, shapes).unwrap_or(Ty::Unknown))
-            .collect();
-        if derives == ct.derives {
+    // Only a changed input can change a derive's provisional type. Resolve
+    // readers in this scope, where even duplicate declarations have a winner.
+    let mut readers = vec![Vec::new(); c.derives.len()];
+    for (i, d) in c.derives.iter().enumerate() {
+        crate::component::first_free(&d.expr, &|_| false, &mut |name| {
+            if let Some((Ref::Derive(j), _)) = scope.lookup(name) {
+                readers[j as usize].push(i);
+            }
+            false
+        });
+    }
+    let mut pending: BTreeSet<usize> = (0..c.derives.len()).collect();
+    for _ in 0..=c.derives.len() {
+        // A cycle must still read the previous round's types.
+        let mut changes = Vec::new();
+        for i in std::mem::take(&mut pending) {
+            let ty = infer(&c.derives[i].expr, &scope, shapes).unwrap_or(Ty::Unknown);
+            if ty != ct.derives[i] {
+                changes.push((i, ty));
+                pending.extend(&readers[i]);
+            }
+        }
+        for (i, ty) in changes {
+            scope.retype(first + i, ty.clone());
+            ct.derives[i] = ty;
+        }
+        if pending.is_empty() {
             break;
         }
-        for (i, t) in derives.iter().enumerate() {
-            scope.retype(first + i, t.clone());
-        }
-        ct.derives = derives;
     }
     #[cfg(test)]
     crate::scope_tests::same_declarations(&scope, &types.component_scope(c, &ct));

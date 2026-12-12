@@ -3,7 +3,7 @@
 
 use super::{
     calls, checks, err, err_if_unknown, infer, ComponentTypes, Ref, Scope, Shapes, Sink, Ty,
-    TypeError,
+    TypeError, Types,
 };
 use contract_syntax::{Action, Component, Expr, Span, Stmt};
 
@@ -42,31 +42,74 @@ impl<'c> Names<'c> {
             actions: first(&mut c.actions.iter().map(|a| a.name.as_str())),
         }
     }
-}
 
-/// Check an action's body, recording each statement's refusal and moving
-/// on. A lifted action's `let` may spell a root name its child never saw.
-pub(super) fn check_body(
-    action: &Action,
-    scope: &Scope,
-    names: &Names<'_>,
-    ct: &mut ComponentTypes,
-    shapes: &Shapes,
-    bindings: &calls::Bindings<'_>,
-    sink: &mut Sink,
-) -> Vec<usize> {
-    let mut cx = Cx {
-        c: names.c,
-        names,
-        ct,
-        shapes,
-        sink,
-        lifted: action.name.contains('#'),
-        bindings,
-        written: Vec::new(),
-    };
-    cx.block(&action.body, scope, &Lets::default());
-    cx.written
+    /// Keep only the slot types inferred from writes. The final pass checks
+    /// every body with the settled types and reports its diagnostics.
+    pub(super) fn probe_writes(&self, ct: &mut ComponentTypes, types: &Types) -> bool {
+        let mut probe = ct.clone();
+        let mut scope = types.component_scope(self.c, &probe);
+        self.check_actions(
+            &mut scope,
+            &mut probe,
+            &types.shapes,
+            None,
+            &mut Sink::default(),
+        );
+        let changed = probe.slots != ct.slots;
+        ct.slots = probe.slots;
+        changed
+    }
+
+    // A probe keeps only assignments. A complete value type cannot change
+    // on unification. Still check invalid action values whose arity can change.
+    fn can_refine(&self, action: &Action, ct: &ComponentTypes) -> bool {
+        calls::any_statement(&action.body, |stmt| {
+            let Stmt::Assign { target, .. } = stmt else {
+                return false;
+            };
+            self.states.get(target.as_str()).is_some_and(|&i| {
+                !ct.slots[i].is_complete() || calls::contains_action(&ct.slots[i])
+            })
+        })
+    }
+
+    pub(super) fn check_actions(
+        &self,
+        scope: &mut Scope,
+        ct: &mut ComponentTypes,
+        shapes: &Shapes,
+        bindings: Option<&calls::Bindings<'_>>,
+        sink: &mut Sink,
+    ) {
+        let empty = Default::default();
+        for (ai, action) in self.c.actions.iter().enumerate() {
+            if bindings.is_none() && !self.can_refine(action, ct) {
+                continue;
+            }
+            let params = action.params.iter().enumerate().map(|(i, p)| {
+                (
+                    p.name.clone(),
+                    Ref::Param(i as u32),
+                    ct.actions[ai][i].clone(),
+                )
+            });
+            scope.push(params.collect());
+            scope.enter_action();
+            let mut cx = Cx {
+                c: self.c,
+                names: self,
+                ct,
+                shapes,
+                sink,
+                lifted: action.name.contains('#'),
+                bindings: bindings.unwrap_or(&empty),
+                written: Vec::new(),
+            };
+            cx.block(&action.body, scope, &Lets::default());
+            scope.pop();
+            scope.retype_written(self.c, cx.ct, &cx.written);
+        }
+    }
 }
 
 struct Cx<'c, 's> {
@@ -462,4 +505,48 @@ fn assign_error(
         ),
         span,
     )
+}
+
+#[test]
+fn probes_only_follow_writes_to_unsettled_slots() {
+    let source = r#"component App
+  state count = 0
+  state copy = none
+  state value = none
+  action increment
+    count = count + 1
+  action saveCopy
+    save()
+  action save
+    if count > 0
+      copy = value
+  action selectItem(item)
+    value = some(item)
+  view
+    button "Select" press=selectItem(42)
+"#;
+    let file = contract_syntax::parse(source).unwrap();
+    let expanded = contract_syntax::inline::calls::expand_file(&file).0;
+    let c = &expanded.components[0];
+    let names = Names::new(c);
+    let pending = Ty::Option(Box::new(Ty::Unknown));
+    let ct = ComponentTypes {
+        slots: vec![Ty::Number, pending.clone(), pending],
+        ..Default::default()
+    };
+    assert!(!names.can_refine(&c.actions[0], &ct));
+    assert!(!names.can_refine(&c.actions[1], &ct));
+    assert!(names.can_refine(&c.actions[2], &ct));
+
+    let checked = crate::check(&file, |_| false).unwrap();
+    let settled = &checked.types.components[0];
+    assert_eq!(settled.slots[1], Ty::Option(Box::new(Ty::Number)));
+    assert!(!names.can_refine(&c.actions[2], settled));
+
+    // The final pass still checks the assignment skipped by every probe.
+    let invalid = contract_syntax::parse(&source.replace("count + 1", "false")).unwrap();
+    assert_eq!(
+        crate::check(&invalid, |_| false).err().unwrap().id,
+        "type-assign"
+    );
 }

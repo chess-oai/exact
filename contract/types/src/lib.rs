@@ -650,6 +650,8 @@ pub(crate) fn fits(
 const MAX_EXPR_DEPTH: u32 = 192;
 
 thread_local! {
+    #[cfg(test)]
+    static INFER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INFER_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -682,6 +684,8 @@ impl Drop for InferDepthGuard {
 /// cross every target ([`Shapes::bounded`]): `some`, `map` and the roster's
 /// options and lists are where an inferred type grows.
 pub fn infer(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeError> {
+    #[cfg(test)]
+    INFER_CALLS.set(INFER_CALLS.get() + 1);
     let _guard = InferDepthGuard::enter(e.span())?;
     let t = infer_unbounded(e, scope, shapes)?;
     shapes.bounded(&t, e.span())?;
