@@ -504,7 +504,6 @@ impl Kernel {
     }
 
     /// The engine tree, mutably.
-    #[cfg(test)]
     pub(crate) fn tree_mut(&mut self) -> &mut LayoutTree {
         engine(&mut self.layout)
     }
@@ -807,9 +806,11 @@ impl Kernel {
             self.mirror();
             engine(&mut self.layout).reset_size_cache_counts();
             let slot = self.layout_root_slot(root, offer)?;
-            for (i, sample) in presented.iter().enumerate() {
+            self.tree_mut().height_slots.clear();
+            for sample in presented {
                 self.validate_presented_height(slot, *sample)?;
-                if presented[..i].iter().any(|p| p.node == sample.node) {
+                let slots = &mut self.tree_mut().height_slots;
+                if slots.insert(sample.node, None).is_some() {
                     return Err(LayoutError::DuplicatePresentedHeight(sample.node).into());
                 }
             }
@@ -954,12 +955,16 @@ impl Kernel {
                 actual: p.epoch,
             });
         }
+        self.validate_height_owner(root, p.node)
+    }
+
+    fn validate_height_owner(&self, root: u32, node: NodeKey) -> Result<(), LayoutError> {
         let slot = self
             .arena
-            .resolve(p.node)
-            .ok_or(LayoutError::UnknownPresentedNode(p.node))?;
+            .resolve(node)
+            .ok_or(LayoutError::UnknownPresentedNode(node))?;
         if slot != root && !self.arena.is_ancestor(root, slot) {
-            return Err(LayoutError::PresentedHeightOutsideRoot(p.node));
+            return Err(LayoutError::PresentedHeightOutsideRoot(node));
         }
         let style = self.arena.style(slot);
         let supported = match style.height {
@@ -967,15 +972,10 @@ impl Kernel {
             Dimension::Auto => style.box_sizing == BoxSizing::BorderBox,
             _ => false,
         };
-        if self.arena.in_paragraph(slot) || !supported {
-            return Err(LayoutError::UnsupportedPresentedHeight(p.node));
-        }
-        let mut ancestor = Some(slot);
-        while let Some(s) = ancestor {
-            if self.arena.style(s).display == Display::None {
-                return Err(LayoutError::UnsupportedPresentedHeight(p.node));
-            }
-            ancestor = self.arena.parent(s);
+        let mut ancestors = std::iter::successors(Some(slot), |&s| self.arena.parent(s));
+        let hidden = |s| self.arena.style(s).display == Display::None;
+        if !supported || self.arena.in_paragraph(slot) || ancestors.any(hidden) {
+            return Err(LayoutError::UnsupportedPresentedHeight(node));
         }
         Ok(())
     }
