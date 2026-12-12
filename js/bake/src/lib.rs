@@ -1003,13 +1003,17 @@ fn digest(bytes: &[u8]) -> String {
 /// Bake `app.contract` and `app.ts` with app-local imports through the host's lean Hermes.
 /// Development or unset trust refreshes the editor declarations beside app.ts.
 pub fn bake(app: &Path, tools: &Tools) -> Result<Baked, String> {
+    bake_for_target(app, tools, None)
+}
+
+fn bake_for_target(app: &Path, tools: &Tools, target: Option<&str>) -> Result<Baked, String> {
     let stage = Scratch::new(&std::env::temp_dir())?;
     bake_in(
         app,
         tools,
         &stage.0,
         &mut BTreeMap::new(),
-        BakeMode::Production(None),
+        BakeMode::Production(target),
         None,
         None,
     )

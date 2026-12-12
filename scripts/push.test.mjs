@@ -44,10 +44,8 @@ function harness(classify=()=>({bundle:true}), runtime=4, {appBake, bake, graphT
   const graph={version:1,sources:{},...(replaceableSources?{replaceableSources}:{}),artifacts:[{name:'app.plan',requires:{sources:{},...planRequires},sha256:sha256(Buffer.from('plan')),bytes:4,kind:'bundle'}]};
   const cohort={version:1,compat,binary:'binary',sources:{}};
   const build={trust:'production',compat,graph};
-  // `targets`: a production build for each [target, rustMode], each its own cohort.
   const builds=targets?targets.map(([target,rustMode],i)=>({trust:'production',compat:{...compat,id:String(i).repeat(32),target,inputs:{...compat.inputs,rustMode}},graph})):[build];
-  const bundled=[];
-  const calls=[], published=[], bundles=[], destinations=[], rows=[];
+  const bundled=[], calls=[], published=[], bundles=[], destinations=[], rows=[];
   const sealed=(name,env)=>{
     calls.push(name);
     expect(env?.EXACT_GAME_PROOF_PROFILE,`${name} shipping profile`).toBe('release');
@@ -98,7 +96,8 @@ function harness(classify=()=>({bundle:true}), runtime=4, {appBake, bake, graphT
       if(name==='typescript'){
         const out=args[args.indexOf('--out')+1];fs.mkdirSync(out,{recursive:true});
         fs.writeFileSync(resolve(out,'app.plan'),'plan');
-        fs.writeFileSync(resolve(out,'app.hbc'),'bytecode');
+        const identity=[args[args.indexOf('--platform')+1],args[args.indexOf('--target')+1]].join('/');
+        fs.writeFileSync(resolve(out,'app.hbc'),targets?identity:'bytecode');
         // The runtime the bake found the module uses (`typescript_runtime_of`).
         fs.writeFileSync(resolve(out,'app.module.json'),JSON.stringify({appId:'fixture',grants:moduleGrants,typescriptRuntime:runtime,...(rustSources?{rustSources}:{}),...(bytecodeVersion?{bytecodeVersion}:{})}));
         for(const [name,text] of Object.entries(entries)){fs.mkdirSync(resolve(out,name,'..'),{recursive:true});fs.writeFileSync(resolve(out,name),text);}
@@ -1225,11 +1224,10 @@ test('push leaves a stream whose binary predates the sources, and refuses when n
   } finally {fs.rmSync(none.root,{recursive:true,force:true})}
 });
 
-// A module of another Hermes bytecode version is for a newer APK: the older cohort is frozen, not a refusal that would
-// keep the newer stream from its update (LLP 1030.006 D4).
+// Each target gets its own bake. A Hermes version mismatch freezes only the older cohort (LLP 1030.006 D4).
 test('push freezes a cohort whose Hermes bytecode version the module does not match', async () => {
   const x86='x86_64-unknown-linux-gnu', arm='aarch64-unknown-linux-gnu';
-  const {root,bindings,published,pusher}=harness(classifyArtifacts,4,{targets:[[x86,'native'],[arm,'native']],bytecodeVersion:98});
+  const {root,bindings,published,pusher,calls,bundles}=harness(classifyArtifacts,4,{targets:[[x86,'native'],[arm,'native']],bytecodeVersion:98});
   try {
     fs.writeFileSync(resolve(root,'app.ts'),'');
     const [older,newer]=bindings.readBuilds();
@@ -1237,6 +1235,8 @@ test('push freezes a cohort whose Hermes bytecode version the module does not ma
     newer.compat.inputs.hermesBytecode=98;
     expect(await pusher({_:[root],origin:root,keys:root})).toBe(0);
     expect(published.map(b=>b.compat.target)).toEqual([arm]);
+    expect(calls.filter(name=>name==='typescript')).toHaveLength(2);
+    expect(bundles[0].assets.find(a=>a.name==='typescript/app.hbc').bytes.toString()).toBe(`linux/${arm}`);
     expect(published[0].graph.artifacts.find(a=>a.name==='typescript/app.hbc').requires.hermesBytecode).toBe(98);
   } finally {fs.rmSync(root,{recursive:true,force:true})}
 });

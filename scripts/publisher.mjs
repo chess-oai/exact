@@ -124,11 +124,11 @@ export function publishTools(app, env, typescript) {
 
 /** A TypeScript app's plan, module pair and named entries, baked as its build
  * script bakes them (`exact_js_bake::bake`, production mode). */
-function bakeTypescript(tool, app, env) {
+function bakeTypescript(tool, app, env, {inputs, target}) {
   const dir = mkdtempSync(resolve(app.target, 'push-ts-'));
   try {
     rmSync(dir, { recursive: true });
-    const r = spawnSync(tool, [app.dir, '--out', dir], { cwd: ROOT, env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    const r = spawnSync(tool, [app.dir, '--out', dir, '--platform', inputs.platform, '--target', target], { cwd: ROOT, env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
     if (r.error || r.status !== 0) refuse(r.error?.message || r.stderr?.trim().split('\n').slice(-6).join('\n') || `exact-js-bake exited with ${r.signal ?? r.status}`);
     return { plan: readFileSync(resolve(dir, 'app.plan')), receipt: readFileSync(resolve(dir, 'app.module.json')), bytecode: readFileSync(resolve(dir, 'app.hbc')), entries: bakedEntries(dir) };
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -408,8 +408,14 @@ export async function streamCandidates(app, origin, found, env, { baker = null, 
   const variants = new Map();
   // The three kinds of bake (LLP 1030.007 D2): the TypeScript module, the Rust module, or the app's own bake, which a
   // snapshot has already made.
-  if (typescript) variants.set(null, bakeTypescript(tools.typescript, app, env));
-  else if (rustPackage(app)) for (const target of nativeTargets.length ? nativeTargets : [null]) variants.set(target, await buildRust(app, { compat: found[0].cohort.compat, env, nativeTarget: target, profile: 'release', baker }));
+  // Contract reach and module bindings both depend on the binary's target.
+  const typescriptKey = ({inputs, target}) => JSON.stringify([inputs.platform, target]);
+  if (typescript) {
+    for (const {cohort: {compat}} of found) {
+      const key = typescriptKey(compat);
+      if (!variants.has(key)) variants.set(key, bakeTypescript(tools.typescript, app, env, compat));
+    }
+  } else if (rustPackage(app)) for (const target of nativeTargets.length ? nativeTargets : [null]) variants.set(target, await buildRust(app, { compat: found[0].cohort.compat, env, nativeTarget: target, profile: 'release', baker }));
   else variants.set(null, snapshot ? { plan: snapshot.bundle.plan.bytes, entries: new Map(snapshot.bundle.assets.filter(a => namedEntry(a.name)).map(a => [a.name, a.bytes])) } : bakeApp(app, env));
   const updates = [];
   for (const { stream, head, cohort: rawCohort, platform, recovered, build: binary } of found) {
@@ -424,7 +430,8 @@ export async function streamCandidates(app, origin, found, env, { baker = null, 
           && hashesTo(b.compat.inputs, stream.compatibilityId))?.compat.inputs ?? null;
         if (exactInputs) cohort = { ...rawCohort, compat: { ...rawCohort.compat, inputs: exactInputs } };
       }
-      let built = variants.get(cohort.compat.target) ?? variants.values().next().value;
+      let built = typescript ? variants.get(typescriptKey(cohort.compat))
+        : variants.get(cohort.compat.target) ?? variants.values().next().value;
       // Without a snapshot's bake the grants are the cohort's: a module's are checked by its own receipt, and a data
       // crate's are its native code, which `dataCrate` covers.
       const evidenceFile = await readBinaryInputFile(head || recovered ? origin : null, cohort, !head || snapshot ? binary : null);
