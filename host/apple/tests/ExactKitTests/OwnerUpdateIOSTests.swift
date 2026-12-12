@@ -353,11 +353,11 @@ final class OwnerUpdateIOSTests: XCTestCase {
     /// view, none where it is the safe area, and what a scaled document's own space holds of it.
     func testTheSessionsBandIsTheUnsafeAreaInTheDocument() {
         let whole = CGRect(x: 0, y: 0, width: 400, height: 800), safe = whole.inset(by: UIEdgeInsets(top: 40, left: 12, bottom: 30, right: 8))
-        XCTAssertEqual(Presenter.band(document: whole, safe: safe), .init(top: 40, right: 8, bottom: 30, left: 12))
-        XCTAssertEqual(Presenter.band(document: safe, safe: safe), .zero)
+        XCTAssertEqual(Presenter.sessionEdges(page: whole, whole: whole, safe: safe, scale: 3).band, .init(top: 40, right: 8, bottom: 30, left: 12))
+        XCTAssertEqual(Presenter.sessionEdges(page: safe, whole: whole, safe: safe, scale: 3).band, .zero)
         // The agent's explicit size at half scale: the same safe area holds twice the document's points
         let scaled = CGRect(x: 0, y: 0, width: 800, height: 1600), safeScaled = scaled.inset(by: UIEdgeInsets(top: 80, left: 24, bottom: 60, right: 16))
-        XCTAssertEqual(Presenter.band(document: scaled, safe: safeScaled), .init(top: 80, right: 16, bottom: 60, left: 24))
+        XCTAssertEqual(Presenter.sessionEdges(page: scaled, whole: scaled, safe: safeScaled, scale: 3).band, .init(top: 80, right: 16, bottom: 60, left: 24))
     }
 
     /// The session's margins are the band the page is fitted inside of (LLP 1123 D13): the safe area where the page is
@@ -365,12 +365,34 @@ final class OwnerUpdateIOSTests: XCTestCase {
     /// home indicator under `resizes-content`, since reach past the page would go under the keys.
     func testTheSessionsMarginsAreTheBandThePageIsFittedInside() {
         let whole = CGRect(x: 0, y: 0, width: 400, height: 800), safe = whole.inset(by: UIEdgeInsets(top: 40, left: 12, bottom: 30, right: 8))
-        XCTAssertEqual(Presenter.margins(page: safe, whole: whole, safe: safe, scale: 3), .init(top: 40, right: 8, bottom: 30, left: 12))
-        XCTAssertEqual(Presenter.margins(page: whole, whole: whole, safe: safe, scale: 3), .zero)
+        XCTAssertEqual(Presenter.sessionEdges(page: safe, whole: whole, safe: safe, scale: 3).margins, .init(top: 40, right: 8, bottom: 30, left: 12))
+        XCTAssertEqual(Presenter.sessionEdges(page: whole, whole: whole, safe: safe, scale: 3).margins, .zero)
         let keyed = CGRect(x: safe.minX, y: safe.minY, width: safe.width, height: 400 - safe.minY)
-        XCTAssertEqual(Presenter.margins(page: keyed, whole: whole, safe: safe, scale: 3), .init(top: 40, right: 8, bottom: 0, left: 12))
+        XCTAssertEqual(Presenter.sessionEdges(page: keyed, whole: whole, safe: safe, scale: 3).margins, .init(top: 40, right: 8, bottom: 0, left: 12))
         let covered = CGRect(x: 0, y: 0, width: 400, height: 400)
-        XCTAssertEqual(Presenter.margins(page: covered, whole: whole, safe: safe, scale: 3), .zero)
+        XCTAssertEqual(Presenter.sessionEdges(page: covered, whole: whole, safe: safe, scale: 3).margins, .zero)
+    }
+
+    func testFittingAScaledPageNeverReportsBothAMarginAndABandOnOneEdge() throws {
+        let session = try fixture()
+        let whole = CGRect(x: -12, y: -40, width: 420, height: 870)
+        let safe = CGRect(x: 0, y: 0, width: 400, height: 800)
+        // Converting the same edge through a transform can leave the page just outside the safe rectangle.
+        let page = safe.insetBy(dx: -0.000001, dy: -0.000001)
+        let fitted = Presenter.sessionEdges(page: page, whole: whole, safe: safe, scale: 3)
+        XCTAssertEqual(fitted.band, .zero)
+        XCTAssertEqual(fitted.margins.top, 40, accuracy: 0.00001)
+        XCTAssertEqual(fitted.margins.right, 8, accuracy: 0.00001)
+        XCTAssertEqual(fitted.margins.bottom, 30, accuracy: 0.00001)
+        XCTAssertEqual(fitted.margins.left, 12, accuracy: 0.00001)
+        var update = SessionUpdateWire()
+        update.band = fitted.band
+        update.margins = fitted.margins
+        XCTAssertNil(session.runtime.ownerReports(session: update.encode()).error)
+
+        let partial = Presenter.sessionEdges(page: safe.insetBy(dx: -2, dy: -1), whole: whole, safe: safe, scale: 3)
+        XCTAssertEqual(partial.band, .init(top: 1, right: 2, bottom: 1, left: 2))
+        XCTAssertEqual(partial.margins, .zero)
     }
 
     func testTheKernelTakesAnEncodedUpdateAndRefusesATruncatedOne() throws {
