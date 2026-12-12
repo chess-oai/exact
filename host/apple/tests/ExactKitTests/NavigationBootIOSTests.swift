@@ -159,8 +159,10 @@ final class NavigationBootIOSTests: XCTestCase {
                 committed = true
                 self.commitTransaction()
             }
-            link.addAction(to: .afterUpdateComplete) { [unowned self] _, _ in
-                guard committed, !event, let session = self.session else { return }
+            link.addAction(to: .afterUpdateComplete) { [unowned self] link, _ in
+                guard committed, let session = self.session else { return }
+                // Ask once: work asked after the hand-off runs at once, and would end the test before the held work runs
+                link.isEnabled = false
                 XCTAssertNotNil(session.firstDrawMs, "the commit drew the content")
                 session.afterBootOwner {
                     XCTAssertNotNil(session.presenter.navigationHost.primaryOwner)
@@ -174,6 +176,24 @@ final class NavigationBootIOSTests: XCTestCase {
         })
         XCTAssertNil(session.presenter.navigationHost.primaryOwner, "no navigation controller in the boot apply")
         waitFor("the first commit and following event") { event }
+    }
+
+    /// Work asked while the holder holds waits through the hand-off for the main queue's next turn. It and work asked
+    /// after the hand-off, before that turn, each run once with the navigation owner.
+    func testWorkAskedAroundTheHandoffRunsWithTheOwner() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "the boot owner needs a visible scene") }
+        let session = try fixture("BARLESS_ROUTE"), nav = session.presenter.navigationHost
+        XCTAssertNotNil(nav.bootOwner)
+        var held: [Bool] = [], later: [Bool] = []
+        session.afterBootOwner { held.append(nav.primaryOwner != nil) }
+        nav.finishBootOwner()
+        XCTAssertEqual(held, [], "the hand-off queues held work on the main queue")
+        XCTAssertNil(nav.bootOwner)
+        session.afterBootOwner { later.append(nav.primaryOwner != nil) }
+        waitFor("both pieces of work") { !held.isEmpty && !later.isEmpty }
+        waitForMainQueue()
+        XCTAssertEqual(held, [true], "the held work runs once, with the owner")
+        XCTAssertEqual(later, [true], "the later work runs once, with the owner")
     }
 
     func testRunLoopFlushReturnsBeforeHandoffInTheSameTurn() throws {
