@@ -512,14 +512,7 @@ impl<D: DataSource> Presenter<D> {
                 if !owns(x) && !owns(y) {
                     return None;
                 }
-                let mut at = Some(node);
-                while let Some(n) = at {
-                    if n.style.display == Display::None {
-                        return None;
-                    }
-                    at = n.parent.and_then(|id| kernel.node(id));
-                }
-                Some(node.id)
+                self.displayed(node.id).then_some(node.id)
             })
             .collect()
     }
@@ -540,7 +533,20 @@ impl<D: DataSource> Presenter<D> {
                         .node(id)
                         .is_some_and(|n| n.style.scroll_snap_type.mandatory())
                         || axis.rested(if vertical { at.1 } else { at.0 }).is_some())
+                    && self.drawn(id)
             })
+    }
+
+    /// Whether neither `id` nor anything around it is `display: none`.
+    fn displayed(&self, id: ViewId) -> bool {
+        let kernel = self.host.kernel();
+        std::iter::successors(kernel.node(id), |n| kernel.node(n.parent?))
+            .all(|n| n.style.display != Display::None)
+    }
+
+    /// Whether a paint draws `id`. A scroller it does not draw has no boxes to read.
+    fn drawn(&self, id: ViewId) -> bool {
+        !self.host.route_hidden_but(id, &self.stage_shows()) && self.displayed(id)
     }
 
     /// Read the new picture's boxes before drawing it. Input still addresses the

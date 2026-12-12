@@ -392,3 +392,80 @@ fn a_hidden_box_declares_no_snap_area() {
     present(&mut p);
     assert_eq!(areas(&mut p), 2);
 }
+
+/// Two tabs, the second over the first. `grow` changes both tabs' layouts, and the pager's
+/// width with them, so its saved areas cannot be carried over (`carry_snap_layouts`).
+const PAGER_IN_A_TAB: &str = r#"component App
+  state at = "pages"
+  state grown = 0
+  action pages
+    at = "pages"
+  action other
+    at = "other"
+  action grow
+    grown = grown + 1
+  view
+    main navigationKey=at width=400 height=400
+      column role="tabpanel" id="panel-pages"
+        column navigationKey="pages"
+          scroll testId="pager" overflow-x="scroll" overflow-y="hidden" scroll-snap-type="x mandatory" display="flex" width=(400 - grown * 20) height=200
+            for i in [1, 2, 3] key=i
+              box width="100%" height=200 flex-shrink=0 scroll-snap-align="start"
+      column role="tabpanel" id="panel-other"
+        column navigationKey="other"
+          box height=(40 + grown * 20)
+      row role="tablist"
+        button "Pages" role="tab" aria-controls="panel-pages" aria-selected=(at == "pages") press=pages testId="pages"
+        button "Other" role="tab" aria-controls="panel-other" aria-selected=(at == "other") press=other testId="other"
+        button "Grow" press=grow testId="grow"
+"#;
+
+/// The pager in its tab, at its second page, with the other tab shown.
+fn hidden_pager(source: &str) -> Presenter<()> {
+    let mut p = boot(source);
+    let pager = id(&p, "pager");
+    p.scroll_to(pager, (400., 0.));
+    present(&mut p);
+    present(&mut p);
+    assert_eq!(p.scroll_of(pager).0, 400.);
+    p.tap(id(&p, "other")).unwrap();
+    present(&mut p);
+    assert!(p.box_of(pager).is_none(), "hidden");
+    p
+}
+
+#[test]
+fn layouts_while_a_pager_is_hidden_add_no_probe_paint() {
+    // Hidden with its tab, or by `display: none` alone.
+    let displayed = PAGER_IN_A_TAB
+        .replace(
+            "role=\"tabpanel\" id=\"panel-pages\"",
+            "display=(at == \"pages\" ? \"block\" : \"none\")",
+        )
+        .replace("role=\"tabpanel\"", "")
+        .replace("navigationKey=at ", "")
+        .replace("navigationKey=\"pages\"", "")
+        .replace("navigationKey=\"other\"", "");
+    for source in [PAGER_IN_A_TAB, &displayed] {
+        let mut p = hidden_pager(source);
+        let probes = p.snap_layout.probe_paints;
+        for _ in 0..3 {
+            p.tap(id(&p, "grow")).unwrap();
+            present(&mut p);
+        }
+        assert_eq!(p.snap_layout.probe_paints, probes);
+    }
+}
+
+#[test]
+fn a_pager_resized_while_hidden_rests_on_its_page_when_shown() {
+    let mut p = hidden_pager(PAGER_IN_A_TAB);
+    let pager = id(&p, "pager");
+    for _ in 0..3 {
+        p.tap(id(&p, "grow")).unwrap();
+        present(&mut p);
+    }
+    p.tap(id(&p, "pages")).unwrap();
+    present(&mut p);
+    assert_eq!(p.scroll_of(pager).0, 340.);
+}
