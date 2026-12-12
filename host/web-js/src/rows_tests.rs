@@ -164,11 +164,8 @@ fn a_pressed_nodes_computed_transition_is_checked_as_an_authors() {
     exact_kernel::style::link_all();
     // LLP 1081 D5, as `style`'s map, then `scale` moved to the press's
     // `--exact-scale`.
-    let map = crate::style::transition_map(
-        &crate::style::transition_entries(&crate::style::transition_spring()),
-        true,
-        false,
-    );
+    let map =
+        crate::style::transition_map(&crate::style::tests::computed_transitions(), true, false);
     assert_eq!(
         crate::style::tests::run(
             &map,

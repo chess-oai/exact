@@ -1252,6 +1252,56 @@ fn press_timing_from_a_bound_transition_matches_literal_lowering() {
     }
 }
 
+/// A transition whose property is `none` (CSS Transitions 1 §2.5) is held, as
+/// `none` is: the bound parser and `Transitions::parse` accept and refuse the same words.
+#[test]
+fn a_bound_transition_naming_none_is_held_as_the_kernel_parses_it() {
+    exact_kernel::style::link_all();
+    let parser = crate::paint::transitions(
+        &crate::paint::motion_words(),
+        &crate::style::transition_spring(),
+    );
+    let sampler = crate::style::transition_spring();
+    // The first eight are accepted, including Exact’s spring extension.
+    const ACCEPTED: usize = 8;
+    let values = [
+        "none",
+        "none 1s",
+        "1s none",
+        "NONE 1s",
+        "none 1s ease 2s",
+        "none ease",
+        "none 0s -1s",
+        "none -exact-spring(300, 30, 1) 0s 0.2s",
+        "none, opacity 1s",
+        "opacity 1s, none 1s",
+        "none 1s, none 1s",
+        "none none",
+        "none opacity",
+        "opacity none",
+        "all none",
+        "none -1s",
+        "none 1s 2s 3s",
+        "none 1s ease linear",
+        "none 1e999s",
+        "none 1s steps(0)",
+        "none -exact-spring(300, 30, 1) 1s",
+        "none bounce",
+        "none 1",
+    ];
+    let map = crate::paint::press_timing_map(&parser, &sampler, false, None);
+    let held = crate::style::tests::run(&map, &values);
+    for (index, (value, held)) in values.iter().zip(held.as_array().unwrap()).enumerate() {
+        let kernel = exact_motion::Transitions::parse(value).is_ok();
+        assert_eq!(
+            !held.is_null(),
+            kernel,
+            "{value}: the bound parser and the kernel"
+        );
+        assert_eq!(kernel, index < ACCEPTED, "{value}");
+    }
+}
+
 #[test]
 fn a_refused_bound_transition_keeps_only_its_written_intent() {
     exact_kernel::style::link_all();

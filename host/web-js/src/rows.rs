@@ -728,10 +728,10 @@ impl Em<'_> {
             }
             StyleId::Transition => {
                 let spring = self.uses.constant("$transitionSpring", style::transition_spring);
-                let entries = self.uses.constant("$transitionEntries", || style::transition_entries(&spring));
+                let parser = crate::paint::Parser::Transition.emit(plan, &mut self.uses);
+                let entries = self.uses.constant("$transitionEntries", || style::transition_entries(&spring, &parser));
                 let mut writes = one("transition", Some(self.uses.share('m', style::transition_map(&entries, press, shift))));
                 if has_press {
-                    let parser = crate::paint::Parser::Transition.emit(plan, &mut self.uses);
                     let map = crate::paint::press_timing_map(&parser, &spring, b.written, None);
                     writes.extend(one("--exact-press-timing", Some(self.uses.share('m', map))));
                 }

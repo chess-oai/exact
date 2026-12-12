@@ -594,9 +594,16 @@ fn spring_entries(sampler: &str) -> String {
 }
 
 /// Map computed CSS transitions, filtering private rows and lowering springs (LLP 1081 D5).
-pub(super) fn transition_entries(sampler: &str) -> String {
+pub(super) fn transition_entries(sampler: &str, parser: &str) -> String {
     let spring = spring_entries(sampler);
-    format!("v=>{{const spring={spring};return v.replace(/\\/\\*[\\s\\S]*?\\*\\//g,\" \").split(/,(?![^(]*\\))/).map(t=>t.trim().replace(/[A-Z]+/g,c=>c.toLowerCase())).filter(t=>t&&!/(^|\\s)(--exact-\\S*|tint-color|exit-animation|layout-transition|press-scale|drag-timeline|symbol-rendering|symbol-palette|symbol-value|symbol-effect|press-haptic|content-transition|scroll-edge-effect|hover-effect|smart-invert|animation-trigger)(?=\\s|$)/i.test(t)).flatMap(t=>/spring\\(/i.test(t)?spring(t):[t]).map(t=>t.replace(/(^|\\s)-exact-tint-color(?=\\s|$)/i,\"$1--exact-tint\"))}}")
+    // A top-level none decides the entire declaration before a private row or
+    // a spring can disappear. Use the same grammar as press and layout timing.
+    let invalid = invalid_unset("transition");
+    format!(
+        r#"v=>{{const spring={spring},text=v.replace(/\/\*[\s\S]*?\*\//g," "),items=text.split(/,(?![^(]*\))/).map(t=>t.trim().replace(/[A-Z]+/g,c=>c.toLowerCase()));
+if(items.some(t=>/(^|\s)none(?=\s|$)/.test(t)))return [({parser})(text,false)?"none":{invalid}];
+return items.filter(t=>t&&!/(^|\s)(--exact-\S*|tint-color|exit-animation|layout-transition|press-scale|drag-timeline|symbol-rendering|symbol-palette|symbol-value|symbol-effect|press-haptic|content-transition|scroll-edge-effect|hover-effect|smart-invert|animation-trigger)(?=\s|$)/i.test(t)).flatMap(t=>/spring\(/i.test(t)?spring(t):[t]).map(t=>t.replace(/(^|\s)-exact-tint-color(?=\s|$)/i,"$1--exact-tint"))}}"#
+    )
 }
 
 mod lengths;

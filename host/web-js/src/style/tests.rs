@@ -846,6 +846,31 @@ fn control_font_size_matches_the_kernel_validation_and_normalization() {
     );
 }
 
+pub(crate) fn computed_transitions() -> String {
+    let spring = transition_spring();
+    let parser = crate::paint::transitions(&crate::paint::motion_words(), &spring);
+    transition_entries(&spring, &parser)
+}
+
+#[test]
+fn bound_none_is_checked_before_lowering_or_composing_the_dom_transition() {
+    exact_kernel::style::link_all();
+    let values = [
+        "none 1s",
+        "1s /**/ NONE ease",
+        "none -exact-spring(300, 30, 1), opacity 1s",
+        "scale 1s, none",
+        "none -1s",
+    ];
+    for compose in [false, true] {
+        let map = transition_map(&computed_transitions(), compose, compose);
+        assert_eq!(
+            run(&map, &values),
+            serde_json::json!(["none", "none", "unset", "unset", "unset"])
+        );
+    }
+}
+
 #[test]
 fn a_computed_transition_is_checked_as_an_authors() {
     // LLP 1081 D5: the new tint becomes the property the browser
@@ -862,7 +887,7 @@ fn a_computed_transition_is_checked_as_an_authors() {
     ];
     assert_eq!(
         run(
-            &transition_map(&transition_entries(&transition_spring()), false, false),
+            &transition_map(&computed_transitions(), false, false),
             &values
         ),
         serde_json::json!([
@@ -880,7 +905,7 @@ fn a_computed_transition_is_checked_as_an_authors() {
 fn bound_spring_transitions_match_the_static_css_writer() {
     exact_kernel::style::link_all();
     assert_spring_transitions(
-        &transition_map(&transition_entries(&transition_spring()), false, false),
+        &transition_map(&computed_transitions(), false, false),
         false,
     );
 }
