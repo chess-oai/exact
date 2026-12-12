@@ -227,8 +227,7 @@ impl Loader<'_> {
         };
         if let Err(all) = self
             .load_entries(&root_key, src, frame)
-            .and_then(|()| self.load_data_packages())
-            .and_then(|()| self.load_view_packages())
+            .and_then(|()| self.load_implicit_packages())
             .and_then(|()| self.name_sources(&root_key))
         {
             return Err(resolve(&self.sources, all));
@@ -573,10 +572,10 @@ pub struct Source {
     pub origin: Origin,
 }
 
-/// A package a `use` reached: the name it was reached by, and where it is.
+/// A package reached by a `use`, data code or a view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
-    /// The name `use` wrote.
+    /// The name the package was reached by.
     pub name: String,
     /// Its version, as its `package.json` says.
     pub version: String,
@@ -631,7 +630,7 @@ pub(crate) fn graph_base(
     let mut loader = Loader::new(app_root, path, root_key.clone(), src, &root_key);
     let loaded = loader
         .load_entries(&root_key, src, frame)
-        .and_then(|()| loader.load_rust_data_packages());
+        .and_then(|()| loader.load_implicit_packages());
     let named = loader.name_sources(&root_key);
     let loaded = loaded.and(named);
     // The components' params (LLP 1121 D15), named as the build names them

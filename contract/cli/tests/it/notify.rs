@@ -602,6 +602,14 @@ fn a_package_only_data_code_imports_is_in_the_plan() {
     )
     .unwrap();
     assert_eq!(extensions(&compile()), ["notifications"]);
+    let graph = contract::source_graph(&contract);
+    assert!(graph.errors.is_empty(), "{:?}", graph.errors);
+    assert_eq!(graph.packages.len(), 1);
+    let package = &graph.packages[0];
+    assert_eq!(package.name, "@exact/notifications");
+    assert!(graph.consulted.contains(&package.manifest));
+    let declaration = package.root.join("exact.json");
+    assert!(graph.sources.iter().any(|s| s.path == declaration));
     let mut r = Runner::boot(
         compile(),
         boxed(Grants(GRANTED)),
