@@ -25,7 +25,7 @@
 //! Cycles are refused (D4), and so is a body that grows past [`LIMIT`]
 //! statements, as soon as it does.
 
-use super::subst::{subst_stmts, Subst};
+use super::subst::rename_stmts;
 use crate::ast::{Action, Component, Expr, File, Stmt};
 use crate::parser::SyntaxError;
 use crate::{Span, HOST_COMMANDS};
@@ -181,15 +181,19 @@ pub(super) fn resolve(
         curried_args.clear();
         return;
     }
-    let originals: Vec<Action> = actions.to_vec();
-    let mut cx = Cx::for_actions(&originals, None, records, ('t', 'u'));
-    for (i, action) in actions.iter_mut().enumerate() {
+    // Each caller reads the original bodies, even when its callee also calls a prop.
+    let mut cx = Cx::for_actions(actions, None, records, ('t', 'u'));
+    let mut resolved = Vec::new();
+    for (i, action) in actions.iter().enumerate() {
         if any_call(&action.body, &marked) {
-            action.body = cx.action(i);
+            resolved.push((i, cx.action(i)));
         }
     }
     curried_args.retain(|name, _| cx.curried_args.contains(name));
     let mut found = cx.errors;
+    for (i, body) in resolved {
+        actions[i].body = body;
+    }
     dedup(&mut found);
     errors.extend(found);
 }
@@ -217,12 +221,7 @@ pub fn hygiene(actions: &mut [Action], records: &BTreeSet<String>) {
             map.insert(p.name.clone(), Expr::Ident(renamed.clone(), p.span));
             p.name = renamed;
         }
-        let body = subst_stmts(
-            &action.body,
-            &mut Subst::values(&map, records),
-            &BTreeMap::new(),
-        );
-        action.body = apart(&body, 'b', records, &mut fresh);
+        action.body = rename_stmts(&action.body, &map, records, 'b', &mut fresh);
         fresh += drawn(&action.body);
     }
 }
@@ -298,100 +297,6 @@ fn drawn(body: &[Stmt]) -> u32 {
         }
     }
     count
-}
-
-/// Every `let` and `match` binding in `body` renamed to a name no author
-/// can write, its reads with it; a call's body is its own and is left as it
-/// is, its arguments and parameters' `let`s renamed with the rest.
-fn apart(body: &[Stmt], tag: char, records: &BTreeSet<String>, fresh: &mut u32) -> Vec<Stmt> {
-    let mut out = Vec::new();
-    let mut rest = body.to_vec();
-    while !rest.is_empty() {
-        let mut stmt = rest.remove(0);
-        match &mut stmt {
-            Stmt::Let { name, expr, span } => {
-                *fresh += 1;
-                let old = std::mem::take(name);
-                let renamed = format!("{old}@{tag}{fresh}");
-                let map = BTreeMap::from([(old, Expr::Ident(renamed.clone(), *span))]);
-                rest = subst_stmts(&rest, &mut Subst::values(&map, records), &BTreeMap::new());
-                out.push(Stmt::Let {
-                    name: renamed,
-                    expr: std::mem::replace(expr, Expr::None(*span)),
-                    span: *span,
-                });
-            }
-            Stmt::If {
-                cond,
-                then,
-                otherwise,
-                span,
-            } => {
-                let mut links = Vec::new();
-                let mut cur_cond = std::mem::replace(cond, Expr::None(*span));
-                let mut cur_then = std::mem::take(then);
-                let mut cur_other = std::mem::take(otherwise);
-                let mut cur_span = *span;
-                let tail = loop {
-                    links.push((cur_cond, apart(&cur_then, tag, records, fresh), cur_span));
-                    if cur_other.len() == 1 && matches!(cur_other[0], Stmt::If { .. }) {
-                        let mut next = cur_other.remove(0);
-                        let Stmt::If {
-                            cond: nc,
-                            then: nt,
-                            otherwise: no,
-                            span: nsp,
-                        } = &mut next
-                        else {
-                            unreachable!()
-                        };
-                        cur_cond = std::mem::replace(nc, Expr::None(*nsp));
-                        cur_then = std::mem::take(nt);
-                        cur_other = std::mem::take(no);
-                        cur_span = *nsp;
-                    } else {
-                        break apart(&cur_other, tag, records, fresh);
-                    }
-                };
-                let mut iter = links.into_iter().rev();
-                let (last_c, last_t, last_sp) = iter.next().expect("at least one link");
-                out.push(iter.fold(
-                    Stmt::If {
-                        cond: last_c,
-                        then: last_t,
-                        otherwise: tail,
-                        span: last_sp,
-                    },
-                    |next, (cond, then, span)| Stmt::If {
-                        cond,
-                        then,
-                        otherwise: vec![next],
-                        span,
-                    },
-                ));
-            }
-            Stmt::Match {
-                subject,
-                some,
-                none,
-                span,
-            } => {
-                *fresh += 1;
-                let renamed = format!("{}@{tag}{fresh}", some.0);
-                let map = BTreeMap::from([(some.0.clone(), Expr::Ident(renamed.clone(), *span))]);
-                let body =
-                    subst_stmts(&some.1, &mut Subst::values(&map, records), &BTreeMap::new());
-                out.push(Stmt::Match {
-                    subject: std::mem::replace(subject, Expr::None(*span)),
-                    some: (renamed, apart(&body, tag, records, fresh)),
-                    none: apart(none, tag, records, fresh),
-                    span: *span,
-                });
-            }
-            _ => out.push(stmt),
-        }
-    }
-    out
 }
 
 /// Keep one refusal per place: a cycle met from each action on it is one
@@ -686,12 +591,13 @@ impl<'a> Cx<'a> {
             .iter()
             .map(|p| (p.name.clone(), Expr::Ident(renamed(&p.name), p.span)))
             .collect();
-        let own = subst_stmts(
+        let own = rename_stmts(
             &callee.body,
-            &mut Subst::values(&map, self.records),
-            &BTreeMap::new(),
+            &map,
+            self.records,
+            self.tags.1,
+            &mut self.fresh,
         );
-        let own = apart(&own, self.tags.1, self.records, &mut self.fresh);
         self.path.push(target.to_string());
         let inner = self.block(&own);
         self.path.pop();

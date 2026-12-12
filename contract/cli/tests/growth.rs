@@ -299,3 +299,46 @@ fn parsing_providers_grows_with_the_section() {
         "4x the providers took {ratio:.2}x the CPU time"
     );
 }
+
+#[test]
+fn expanding_an_action_scales_with_its_locals() {
+    let dir = Scratch::new(format!("contract-locals-growth-{}", std::process::id()));
+    let mut paths = Vec::new();
+    for count in [80, 320] {
+        let mut source = String::from(
+            "component App\n  state value = 0\n  action run\n    add(value)\n  action add(x: number)\n    let n0 = x\n",
+        );
+        for i in 1..count {
+            source.push_str(&format!("    let n{i} = n{} + 1\n", i - 1));
+        }
+        source.push_str(&format!(
+            "    value = n{}\n  view\n    button press=run\n      text \"Run\"\n",
+            count - 1
+        ));
+        let path = dir.join(format!("app{count}.contract"));
+        std::fs::write(&path, source).unwrap();
+        paths.push(path);
+    }
+    scope_growth(&dir, &paths);
+}
+
+#[test]
+fn slot_fills_share_the_callers_providers() {
+    let dir = Scratch::new(format!("contract-fill-growth-{}", std::process::id()));
+    let mut paths = Vec::new();
+    for count in [64, 256] {
+        let mut source = String::from("fn add(a: number, b: number): number = a + b\ncomponent App\n  state n = 0\n  provide\n");
+        for i in 0..count {
+            source.push_str(&format!("    p{i} = add(n, {i})\n"));
+        }
+        source.push_str("  view\n    column\n");
+        source.push_str(&"      Twice()\n        text \"item\"\n".repeat(count));
+        source.push_str(
+            "component Twice\n  slot\n  view\n    column\n      children\n      children\n",
+        );
+        let path = dir.join(format!("app{count}.contract"));
+        std::fs::write(&path, source).unwrap();
+        paths.push(path);
+    }
+    scope_growth(&dir, &paths);
+}

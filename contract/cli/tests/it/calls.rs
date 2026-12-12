@@ -564,6 +564,36 @@ component Row
 }
 
 #[test]
+fn sibling_calls_keep_their_own_locals_and_read_the_same_child_prop() {
+    let mut r = boot(
+        r#"component App
+  view
+    Child(label="child")
+component Child
+  props
+    label: string
+  state left = ""
+  state right = ""
+  action first(value: string)
+    let local = value + label
+    left = local
+  action second(value: string)
+    let local = label + value
+    right = local
+  action both
+    let local = "A"
+    first(local)
+    second("B")
+  view
+    button press=both testId="both"
+      text `${left}/${right}` testId="result"
+"#,
+    );
+    press(&mut r, "both");
+    assert_eq!(text_of(&r, "result"), "Achild/childB");
+}
+
+#[test]
 fn a_let_after_a_call_reads_its_own_value_in_the_callees_freed_local() {
     let src = r#"component App
   state out = ""

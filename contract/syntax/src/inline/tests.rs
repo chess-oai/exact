@@ -167,6 +167,33 @@ fn call_count(e: &Expr, wanted: &str) -> usize {
 }
 
 #[test]
+fn prop_sharing_follows_a_deep_clock_dependency_without_recursing() {
+    let mut source = String::from("fn stamp(): number = performanceNow()\ncomponent App\n");
+    for i in 0..2048 {
+        source.push_str(&format!("  derive time{i} = 1 + time{}\n", i + 1));
+    }
+    source.push_str(
+        r#"  derive time2048 = stamp()
+  view
+    Cell(value=time0 + 1)
+component Cell
+  props
+    value: number
+  view
+    text `${value}/${value}`
+"#,
+    );
+    let file = crate::parse(&source).unwrap();
+    let view = super::inline(&file).unwrap();
+    let reads = crate::Node::walk(&view)
+        .flat_map(crate::Node::exprs)
+        .flat_map(Expr::walk)
+        .filter(|e| matches!(e, Expr::Ident(name, _) if name == "time0"))
+        .count();
+    assert_eq!(reads, 2);
+}
+
+#[test]
 fn prop_sharing_keeps_handlers_and_clock_readers_inline() {
     let file = crate::parse(
         r#"fn stamp(): number = performanceNow()
@@ -591,6 +618,28 @@ fn prop_sharing_keeps_the_prop_as_its_value() {
 }
 
 #[test]
+fn sparse_prop_reads_bind_only_repeated_names_in_lexical_order() {
+    let span = Span::default();
+    let names = (0..512).map(|i| format!("p{i}")).collect();
+    let reads = [511, 7, 20, 511, 20].map(|i| Expr::Ident(format!("p{i}"), span));
+    let list = Expr::List(reads.into(), span);
+    let shared = super::derives::share_props(&list, &names);
+    let mut expr = &shared;
+    for expected in ["p20", "p511"] {
+        let Expr::Let {
+            name, value, body, ..
+        } = expr
+        else {
+            panic!("{shared:?}");
+        };
+        assert_eq!(name, expected);
+        assert_eq!(**value, Expr::Ident(expected.into(), span));
+        expr = body;
+    }
+    assert_eq!(expr, &list);
+}
+
+#[test]
 fn a_shared_derive_is_evaluated_exactly_where_its_readers_evaluated_it() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let (mut shared, mut traps) = (0, 0);
@@ -891,6 +940,55 @@ fn lifted_actions_take_only_the_captures_they_read() {
 }
 
 #[test]
+fn forwarded_fills_restore_each_callers_providers() {
+    let file = crate::parse(
+        r#"component App
+  provide
+    label = "app"
+  view
+    Frame()
+      Label()
+component Frame
+  provide
+    label = "frame"
+  slot
+  view
+    Twice()
+      Label()
+      children
+      Label()
+component Twice
+  provide
+    label = "twice"
+  slot
+  view
+    column
+      children
+      Label()
+      children
+component Label
+  inject
+    label: string
+  view
+    text label
+"#,
+    )
+    .unwrap();
+    let view = super::inline(&file).unwrap();
+    let labels: Vec<_> = crate::Node::walk(&view)
+        .flat_map(crate::Node::exprs)
+        .filter_map(|e| match e {
+            Expr::Str(s, _) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        ["frame", "app", "frame", "twice", "frame", "app", "frame"]
+    );
+}
+
+#[test]
 fn slot_name_taken_attaches_both_lines_and_merges_without_duplicates() {
     // Two colliding names against `provide`, plus a fill rendered at two
     // `children` nodes (must not duplicate related entries).
@@ -1001,4 +1099,36 @@ component Group
             (16, "`SupplyB`'s `slot` supplies `b` here"),
         ]
     );
+}
+
+#[test]
+fn lifted_actions_share_component_names_but_not_local_bindings() {
+    let parsed = crate::parse(
+        "component App
+  view
+    Panel(value=3)
+
+component Panel
+  props
+    value: number
+  state seen = 0
+  action first
+    let temp = 1
+    seen = temp
+  action local(value: number)
+    seen = value
+  action read
+    seen = value
+  action relay(value: number)
+    read()
+  view
+    button \"Relay\" press=relay(4)
+",
+    )
+    .unwrap();
+    let expanded = super::expand(&parsed).unwrap();
+    // A parameter hides the prop only in its own body. The action
+    // that relay calls still captures the prop.
+    let counts: Vec<_> = expanded.action_captures.iter().map(Vec::len).collect();
+    assert_eq!(counts, [0, 0, 1, 1]);
 }

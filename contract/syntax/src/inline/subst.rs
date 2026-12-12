@@ -17,18 +17,13 @@ pub(super) enum Replacement<'a> {
     Expr(&'a Expr),
 }
 
-pub(super) trait SubstitutionValue: Clone {
+pub(super) trait SubstitutionValue {
     fn replacement(&self) -> Replacement<'_>;
-    /// Add the names that occur free in the replacement.
-    fn free_names(&self, out: &mut BTreeSet<String>);
 }
 
 impl SubstitutionValue for String {
     fn replacement(&self) -> Replacement<'_> {
         Replacement::Name(self)
-    }
-    fn free_names(&self, out: &mut BTreeSet<String>) {
-        out.insert(self.clone());
     }
 }
 
@@ -39,16 +34,13 @@ impl SubstitutionValue for Expr {
             expr => Replacement::Expr(expr),
         }
     }
-    fn free_names(&self, out: &mut BTreeSet<String>) {
-        free_names(self, &mut Vec::new(), out)
-    }
 }
 
 /// Replacements by name, applied under the binders in force.
 pub(super) struct Subst<'m, T> {
     map: &'m BTreeMap<String, T>,
     /// Every name free in some replacement, computed at the first binder.
-    free: OnceCell<BTreeSet<String>>,
+    free: OnceCell<BTreeSet<&'m str>>,
     /// Binders in force, innermost last: each hides its name's replacement,
     /// and a renamed one replaces its name by the new spelling.
     binders: Vec<(String, Option<String>)>,
@@ -56,9 +48,11 @@ pub(super) struct Subst<'m, T> {
     /// and `match` variables) are values, never callable, so a call that
     /// spells one names a function (`t("key")` beside `for t in …`).
     calls: bool,
+    /// During action composition, freshen every statement binder in source order.
+    locals: Option<(char, u32)>,
     /// Value props, injects, states, device facts and derives replace value
     /// reads only, even when a derive's body looks like a curried action.
-    pub(super) value_only: BTreeSet<String>,
+    pub(super) value_only: &'m BTreeSet<String>,
     /// The declared record constructors: shapes that are not `fn`s. A call
     /// spelling one constructs that record ahead of any scoped name (LLP
     /// 1035.005.000 D3), so its head is never replaced — its arguments are.
@@ -72,12 +66,14 @@ pub(super) struct Subst<'m, T> {
 
 impl<'m, T: SubstitutionValue> Subst<'m, T> {
     pub(super) fn new(map: &'m BTreeMap<String, T>, records: &'m BTreeSet<String>) -> Self {
+        static EMPTY: BTreeSet<String> = BTreeSet::new();
         Subst {
             map,
             free: OnceCell::new(),
             binders: Vec::new(),
             calls: true,
-            value_only: BTreeSet::new(),
+            value_only: &EMPTY,
+            locals: None,
             records,
             callee: None,
         }
@@ -101,8 +97,8 @@ impl<'m, T: SubstitutionValue> Subst<'m, T> {
         }
     }
 
-    pub(super) fn with_value_only(mut self, names: &BTreeSet<String>) -> Self {
-        self.value_only.clone_from(names);
+    pub(super) fn with_value_only(mut self, names: &'m BTreeSet<String>) -> Self {
+        self.value_only = names;
         self
     }
 
@@ -134,11 +130,17 @@ impl<'m, T: SubstitutionValue> Subst<'m, T> {
         })
     }
 
-    fn free(&self) -> &BTreeSet<String> {
+    fn free(&self) -> &BTreeSet<&'m str> {
         self.free.get_or_init(|| {
             let mut out = BTreeSet::new();
+            let mut bound = Vec::new();
             for value in self.map.values() {
-                value.free_names(&mut out);
+                match value.replacement() {
+                    Replacement::Name(name) => {
+                        out.insert(name);
+                    }
+                    Replacement::Expr(e) => free_names(e, &mut bound, &mut out),
+                }
             }
             out
         })
@@ -157,7 +159,7 @@ impl<'m, T: SubstitutionValue> Subst<'m, T> {
         let spelled = if self.free().contains(var) || self.introduced(var) {
             (1u32..)
                 .map(|k| format!("{var}@{k}"))
-                .find(|c| !occurs(c) && !self.free().contains(c) && !self.introduced(c))
+                .find(|c| !occurs(c) && !self.free().contains(c.as_str()) && !self.introduced(c))
                 .expect("an unused binder name")
         } else {
             var.to_owned()
@@ -165,6 +167,16 @@ impl<'m, T: SubstitutionValue> Subst<'m, T> {
         let renamed = (spelled != var).then(|| spelled.clone());
         self.binders.push((var.to_owned(), renamed));
         spelled
+    }
+
+    fn enter_stmt(&mut self, var: &str, body: &[Stmt]) -> String {
+        let Some((tag, next)) = &mut self.locals else {
+            return self.enter(var, &|n| body.iter().any(|st| stmt_occurs(st, n)));
+        };
+        *next += 1;
+        let name = format!("{var}@{tag}{next}");
+        self.binders.push((var.to_owned(), Some(name.clone())));
+        name
     }
 
     fn leave(&mut self) {
@@ -318,6 +330,22 @@ pub(super) fn subst_expr<T: SubstitutionValue>(e: &Expr, s: &mut Subst<'_, T>) -
     }
 }
 
+/// Rename an action's parameters and statement binders together. Revisiting
+/// the remaining statements at each `let` makes a chain of locals quadratic.
+pub(super) fn rename_stmts(
+    body: &[Stmt],
+    params: &BTreeMap<String, Expr>,
+    records: &BTreeSet<String>,
+    tag: char,
+    fresh: &mut u32,
+) -> Vec<Stmt> {
+    let mut s = Subst::values(params, records);
+    s.locals = Some((tag, *fresh));
+    let body = subst_stmts(body, &mut s, &BTreeMap::new());
+    *fresh = s.locals.unwrap().1;
+    body
+}
+
 /// A child action's body, its names substituted: assignment targets renamed
 /// with `names`, expressions through `s` (props, injects, renamed states
 /// and actions, derives as expressions). A `let` binds for the rest of its
@@ -328,6 +356,9 @@ pub(super) fn subst_stmts(
     s: &mut Subst<'_, Expr>,
     names: &BTreeMap<String, String>,
 ) -> Vec<Stmt> {
+    // Calls in this block share the component's replacements and free names.
+    // Each body pops its binders before the next call.
+    let mut callee = None;
     let mut lets = 0;
     let out = stmts
         .iter()
@@ -335,8 +366,7 @@ pub(super) fn subst_stmts(
         .map(|(i, st)| match st {
             Stmt::Let { name, expr, span } => {
                 let expr = subst_expr(expr, s);
-                let rest = &stmts[i + 1..];
-                let name = s.enter(name, &|n| rest.iter().any(|st| stmt_occurs(st, n)));
+                let name = s.enter_stmt(name, &stmts[i + 1..]);
                 lets += 1;
                 Stmt::Let {
                     name,
@@ -429,12 +459,10 @@ pub(super) fn subst_stmts(
                 span,
             } => {
                 let subject = subst_expr(subject, s);
-                let none = subst_stmts(none, s, names);
-                let var = s.enter(&some.0, &|name| {
-                    some.1.iter().any(|st| stmt_occurs(st, name))
-                });
+                let var = s.enter_stmt(&some.0, &some.1);
                 let body = subst_stmts(&some.1, s, names);
                 s.leave();
+                let none = subst_stmts(none, s, names);
                 Stmt::Match {
                     subject,
                     some: (var, body),
@@ -470,11 +498,14 @@ pub(super) fn subst_stmts(
                     .collect();
                 match s.callee {
                     Some(map) => {
-                        let mut deep = Subst::new(map, s.records)
-                            .with_value_only(&s.value_only)
-                            .into_calls(map);
-                        deep.calls = s.calls;
-                        inner.extend(subst_stmts(&body[params..], &mut deep, names));
+                        let deep = callee.get_or_insert_with(|| {
+                            let mut deep = Subst::new(map, s.records)
+                                .with_value_only(s.value_only)
+                                .into_calls(map);
+                            deep.calls = s.calls;
+                            deep
+                        });
+                        inner.extend(subst_stmts(&body[params..], deep, names));
                     }
                     None => inner.extend(body[params..].iter().cloned()),
                 }
@@ -498,15 +529,15 @@ pub(super) fn subst_stmts(
 
 /// Add the names free in `e` (a call's head included: substitution
 /// replaces it too), skipping those `bound` holds.
-fn free_names(e: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
+fn free_names<'a>(e: &'a Expr, bound: &mut Vec<&'a str>, out: &mut BTreeSet<&'a str>) {
     if let Expr::Ident(n, _) | Expr::Call(n, _, _) = e {
-        if !bound.contains(n) {
-            out.insert(n.clone());
+        if !bound.contains(&n.as_str()) {
+            out.insert(n);
         }
     }
     for (child, binds) in e.scoped_operands() {
         let depth = bound.len();
-        bound.extend(binds.iter().map(String::from));
+        bound.extend(binds.iter());
         free_names(child, bound, out);
         bound.truncate(depth);
     }
@@ -568,4 +599,31 @@ fn constant_string(e: &Expr, out: &mut String) -> bool {
 pub(super) fn is_tabpanel(e: &Expr) -> bool {
     let mut text = String::new();
     constant_string(e, &mut text) && text == "tabpanel"
+}
+
+#[test]
+fn free_names_borrow_call_heads_and_respect_arrow_scope() {
+    let span = crate::Span::default();
+    let callback = Expr::Arrow {
+        params: vec!["row".into()],
+        body: Box::new(Expr::Ident("row".into(), span)),
+        span,
+    };
+    let map = BTreeMap::from([
+        (
+            "first".into(),
+            Expr::Call("load".into(), vec![callback], span),
+        ),
+        ("second".into(), Expr::Ident("next".into(), span)),
+    ]);
+    let records = BTreeSet::new();
+    let mut s = Subst::new(&map, &records);
+    let Expr::Call(head, ..) = &map["first"] else {
+        unreachable!()
+    };
+    let stored: &str = s.free().get("load").unwrap();
+    assert!(std::ptr::eq(stored, head.as_str()));
+    assert_eq!(s.enter("row", &|_| false), "row");
+    assert_eq!(s.enter("load", &|_| false), "load@1");
+    assert_eq!(s.enter("next", &|_| false), "next@1");
 }

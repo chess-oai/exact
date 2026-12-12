@@ -448,23 +448,31 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
         }
         (action_subst, resolved)
     };
+    // Substitution restores its binders after each body. Share the component
+    // scope and its free names unless a parameter hides a component name.
+    let mut shared = Subst::new(&component_names, records)
+        .with_value_only(&value_names)
+        .into_calls(&component_names);
     let raw_bodies: Vec<Vec<Stmt>> = c
         .actions
         .iter()
         .map(|a| {
-            // An action's declared parameters are still the
-            // innermost binders and shadow same-named captures.
-            let mut action_subst = component_names.clone();
-            for param in &a.params {
-                action_subst.remove(&param.name);
-            }
-            let body = subst_stmts(
-                &a.body,
-                &mut Subst::new(&action_subst, records)
+            let body = if a
+                .params
+                .iter()
+                .any(|p| component_names.contains_key(&p.name))
+            {
+                let mut local = component_names.clone();
+                for param in &a.params {
+                    local.remove(&param.name);
+                }
+                let mut scoped = Subst::new(&local, records)
                     .with_value_only(&value_names)
-                    .into_calls(&component_names),
-                &names,
-            );
+                    .into_calls(&component_names);
+                subst_stmts(&a.body, &mut scoped, &names)
+            } else {
+                subst_stmts(&a.body, &mut shared, &names)
+            };
             call_marked(body, &called)
         })
         .collect();
@@ -502,7 +510,12 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
         .chain(&c.injects)
         .filter(|p| !p.ty.as_ref().is_some_and(is_action))
         .filter(|p| computed(&child_subst[&p.name]))
-        .filter(|p| !reads_clock(&child_subst[&p.name], ctx.file, &mut BTreeSet::new()))
+        .filter(|p| {
+            !child_subst[&p.name]
+                .walk()
+                .filter_map(reader)
+                .any(|r| ctx.clock_readers.contains(&r))
+        })
         .map(|p| p.name.clone())
         .collect();
     let resolved: Vec<Expr> = {
@@ -693,11 +706,9 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
     // The fill is the use site's: inlined in this scope, at each
     // `children` node of the child's view that renders it.
     let fill = (c.slot && !ctx.discarded_slots.contains(name)).then(|| {
-        let mut provides = ctx.provides.clone();
         let nodes = if c.exposes.is_empty() {
             children.clone()
         } else {
-            provides.extend(substitute_providers(name, true, &c.exposes, &mut child));
             rename_nodes(
                 children,
                 &BTreeMap::new(),
@@ -710,7 +721,8 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
             nodes,
             subst: subst.map().clone(),
             value_only: subst.value_only.clone(),
-            provides,
+            caller_depth: ctx.provides.len(),
+            exposes: substitute_providers(name, true, &c.exposes, &mut child),
             outer: ctx.fill.clone(),
             instance: ctx.instance,
             group: if c.exposes.is_empty() {
@@ -778,28 +790,46 @@ fn computed(mut e: &Expr) -> bool {
     )
 }
 
-fn reads_clock(e: &Expr, file: &File, seen: &mut BTreeSet<String>) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Reader<'a> {
+    Call(&'a str),
+    Derive(&'a str),
+}
+
+fn reader(e: &Expr) -> Option<Reader<'_>> {
     match e {
-        Expr::Call(name, _, _) if name == "performanceNow" => return true,
-        Expr::Call(name, _, _) => {
-            if seen.insert(format!("fn:{name}")) {
-                if let Some(f) = file.fns.iter().find(|f| &f.name == name) {
-                    if reads_clock(&f.body, file, seen) {
-                        return true;
-                    }
-                }
-            }
-        }
-        Expr::Ident(name, _) if seen.insert(format!("derive:{name}")) => {
-            if let Some(d) = file.components[0].derives.iter().find(|d| &d.name == name) {
-                if reads_clock(&d.expr, file, seen) {
-                    return true;
-                }
-            }
-        }
-        _ => {}
+        Expr::Call(name, _, _) => Some(Reader::Call(name)),
+        Expr::Ident(name, _) => Some(Reader::Derive(name)),
+        _ => None,
     }
-    e.operands().any(|e| reads_clock(e, file, seen))
+}
+
+/// Follow uses outward from the clock once per expansion. A computed prop
+/// then needs only its own expression, even across long chains and cycles.
+pub(super) fn clock_readers(file: &File) -> BTreeSet<Reader<'_>> {
+    let functions = file.fns.iter().map(|f| (Reader::Call(&f.name), &f.body));
+    let derives = file.components[0]
+        .derives
+        .iter()
+        .map(|d| (Reader::Derive(&d.name), &d.expr));
+    let mut seen = BTreeSet::new();
+    let mut users = BTreeMap::new();
+    for (name, body) in functions.chain(derives) {
+        // As in expansion, only the first declaration of a name is visible.
+        if seen.insert(name) {
+            for read in body.walk().filter_map(reader) {
+                users.entry(read).or_insert_with(Vec::new).push(name);
+            }
+        }
+    }
+    let mut readers = BTreeSet::new();
+    let mut pending = vec![Reader::Call("performanceNow")];
+    while let Some(name) = pending.pop() {
+        if readers.insert(name) {
+            pending.extend(users.remove(&name).unwrap_or_default());
+        }
+    }
+    readers
 }
 
 /// Sharing stays within one binding, and so within one evaluation: the plan
