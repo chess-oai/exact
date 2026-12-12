@@ -369,6 +369,14 @@ fn index_code(cs: &[(usize, char)], closes: &mut [usize]) {
 
 /// Scans one block's content ranges as a single run of inline text.
 pub(crate) fn scan(source: &str, content: &[B], out: &mut Out) {
+    // A bare URL needs a colon. All other constructs need a marker.
+    if !content.iter().any(|r| {
+        source[r.clone()]
+            .bytes()
+            .any(|b| matches!(b, b'\\' | b'`' | b'<' | b'[' | b'*' | b'_' | b'~' | b':'))
+    }) {
+        return;
+    }
     let Some(mut scanner) = scanner(source, content, out, true) else {
         return;
     };

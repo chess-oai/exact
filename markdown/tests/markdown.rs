@@ -15,6 +15,10 @@ fn spans(source: &str, reveal: Option<Range>) -> Vec<(String, u8)> {
         .collect()
 }
 
+fn targets(spans: &[Span]) -> Vec<(&str, u8)> {
+    spans.iter().map(|s| (s.href.as_str(), s.style)).collect()
+}
+
 fn hidden(source: &str, reveal: Option<Range>) -> Vec<String> {
     style(source, reveal)
         .hidden
@@ -163,15 +167,13 @@ fn ranges_are_utf16_code_units() {
 
 #[test]
 fn links_autolinks_and_bare_urls() {
-    let source = "See <https://a.example/x>, https://b.example/y(z). And ![alt text](pic.png) or mail <me@example.com>";
-    let styled = style(source, None);
-    let targets: Vec<(&str, u8)> = styled
-        .spans
-        .iter()
-        .map(|s| (s.href.as_str(), s.style))
-        .collect();
     assert_eq!(
-        targets,
+        targets(&style("東京\nhttps://a.example", None).spans),
+        [("https://a.example", LINK)]
+    );
+    let source = "See <https://a.example/x>, https://b.example/y(z). And ![alt text](pic.png) or mail <me@example.com>";
+    assert_eq!(
+        targets(&style(source, None).spans),
         [
             ("https://a.example/x", LINK),
             ("https://b.example/y(z)", LINK),
@@ -209,14 +211,8 @@ fn angle_destinations_keep_parentheses_spaces_and_escapes() {
     ] {
         for (prefix, kind) in [("", LINK), ("!", IMAGE)] {
             let source = format!("[before](u) {prefix}[日本😀]({destination}) [after](e(f))");
-            let styled = style(&source, None);
-            let targets: Vec<_> = styled
-                .spans
-                .iter()
-                .map(|span| (span.href.as_str(), span.style))
-                .collect();
             assert_eq!(
-                targets,
+                targets(&style(&source, None).spans),
                 [("u", LINK), (target, kind), ("e(f)", LINK)],
                 "{source}"
             );

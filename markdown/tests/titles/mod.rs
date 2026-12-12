@@ -19,14 +19,8 @@ fn titles_keep_parentheses_and_escapes() {
     ] {
         for (prefix, kind) in [("", LINK), ("!", IMAGE)] {
             let source = format!("[before](u) {prefix}[a]({destination}) [after](e)");
-            let styled = style(&source, None);
-            let targets: Vec<_> = styled
-                .spans
-                .iter()
-                .map(|span| (span.href.as_str(), span.style))
-                .collect();
             assert_eq!(
-                targets,
+                targets(&style(&source, None).spans),
                 [("u", LINK), (target, kind), ("e", LINK)],
                 "{source}"
             );
