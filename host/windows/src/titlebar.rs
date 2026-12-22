@@ -96,50 +96,29 @@ impl TitleBar {
 
     unsafe fn measure(&self, hwnd: HWND) {
         let mut client = RECT::default();
-        let mut window = RECT::default();
         let mut origin = POINT::default();
         if IsIconic(hwnd) != 0
             || GetClientRect(hwnd, &mut client) == 0
-            || GetWindowRect(hwnd, &mut window) == 0
             || ClientToScreen(hwnd, &mut origin) == 0
         {
             return;
         }
         let dpi = GetDpiForWindow(hwnd);
         let edge = if IsZoomed(hwnd) != 0 { 0 } else { border(dpi) };
-        let mut rect = RECT::default();
-        // DWM returns window-relative bounds only after the window is visible.
-        let measured = IsWindowVisible(hwnd) != 0
-            && DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CAPTION_BUTTON_BOUNDS as u32,
-                (&mut rect as *mut RECT).cast(),
-                size_of::<RECT>() as u32,
-            ) >= 0
-            && rect.right > rect.left
-            && rect.bottom > rect.top;
-        let (mut left, mut bottom) = if measured {
-            (
-                rect.left + window.left - origin.x,
-                rect.bottom + window.top - origin.y,
-            )
-        } else {
-            (
-                client.right - 3 * GetSystemMetricsForDpi(SM_CXSIZE, dpi),
-                edge + GetSystemMetricsForDpi(SM_CYCAPTION, dpi),
-            )
-        };
-        // Some maximized windows report the group but decline individual
-        // button hits. Only route a hit to a button the system measured.
-        let buttons = if IsZoomed(hwnd) != 0 {
-            caption_buttons(hwnd, origin)
-        } else {
-            [None; 3]
-        };
-        for (r, _) in buttons.iter().flatten() {
-            left = left.min(r.left);
-            bottom = bottom.max(r.bottom);
-        }
+        // WM_GETTITLEBARINFOEX and ClientToScreen use the same DPI context.
+        // DWM's group bounds can mix physical and logical pixels.
+        let buttons = caption_buttons(hwnd, origin);
+        let (left, bottom) = buttons
+            .iter()
+            .flatten()
+            .map(|(r, _)| (r.left, r.bottom))
+            .reduce(|(x, y), (left, bottom)| (x.min(left), y.max(bottom)))
+            .unwrap_or_else(|| {
+                (
+                    client.right - 3 * GetSystemMetricsForDpi(SM_CXSIZE, dpi),
+                    edge + GetSystemMetricsForDpi(SM_CYCAPTION, dpi),
+                )
+            });
         self.band.set(Band {
             buttons,
             width: client.right,
