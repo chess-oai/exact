@@ -34,8 +34,9 @@ The optional D3D11 and DirectComposition tally measures presentation. W1 still r
   borders. [Check](../host/windows/tests/labels.rs) the rounded
   corners, label pixels and focus change at 96, 120, 144 and 192 DPI.
 - **Shared title bar.** A custom window can extend its CPU surface into
-  the caption. Reserve the system buttons in client pixels and clear
-  their pixels before presenting. Windows handles the buttons and resize
+  the caption. Use the individual button rectangles in the window’s DPI
+  context for layout, clearing the frame and hit testing. This keeps all
+  three in client pixels at any scale. Windows handles the buttons and resize
   edges first. Blank space in the remaining band moves the window when
   the displayed controls decline the hit. Check the [native window](../host/windows/tests/titlebar.rs)
   before and after extending its frame, then maximize and restore on Windows.

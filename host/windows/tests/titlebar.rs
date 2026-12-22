@@ -2,7 +2,9 @@
 
 use exact_windows::{titlebar::TitleBar, Frame};
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::ClientToScreen, UI::WindowsAndMessaging::*,
+    Foundation::*,
+    Graphics::Gdi::ClientToScreen,
+    UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
 #[test]
@@ -11,6 +13,8 @@ fn blank_space_moves_the_window_but_controls_and_resize_edges_keep_input() {
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
     }
     unsafe {
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+        assert!(!previous.is_null());
         let class = windows_sys::core::w!("TitleBarProbe");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(procedure),
@@ -46,7 +50,12 @@ fn blank_space_moves_the_window_but_controls_and_resize_edges_keep_input() {
             let point = ((top.x + x) as u16 as isize) | (((top.y + y) as isize) << 16);
             SendMessageW(hwnd, WM_NCHITTEST, 0, point) as u32
         };
+        // Let Windows expose the actual caption. In a 96 DPI process on
+        // a scaled display the cutout must still fit the original title bar.
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        assert_ne!(MoveWindow(hwnd, 0, 0, 900, 600, 0), 0);
         let (width, height) = bar.inset();
+        assert!(height <= before.y - top.y);
         assert!(width > 0 && height > 0);
         let mut client = RECT::default();
         assert_ne!(GetClientRect(hwnd, &mut client), 0);
@@ -65,5 +74,6 @@ fn blank_space_moves_the_window_but_controls_and_resize_edges_keep_input() {
         assert_eq!(hit(100, height + 5), HTCLIENT);
         assert_ne!(DestroyWindow(hwnd), 0);
         UnregisterClassW(class, wc.hInstance);
+        SetThreadDpiAwarenessContext(previous);
     }
 }
