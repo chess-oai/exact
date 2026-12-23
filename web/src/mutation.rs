@@ -938,14 +938,14 @@ pub(crate) fn script(
     crate::focus::wire_rows(plan, &mut row_hooks);
     crate::media::push_row_hooks(plan, &mut row_hooks);
     row_hooks.after_patch = crate::head::patch_end(authored.unwrap_or(plan), census);
-    let retained_scroll = routed && crate::route_scroll::enabled(plan);
-    if retained_scroll {
+    if routed && crate::route_scroll::enabled(plan) {
         crate::route_scroll::wire_mount(&mut row_hooks);
     }
     let split = routed && crate::routes::split::active(plan, census);
-    if plan.facts.media.enabled() && !split {
+    let media = plan.facts.media.enabled();
+    if split || media {
         row_hooks.after_patch =
-            crate::media::after_patch(!row_hooks.after_patch.is_empty(), false, true);
+            crate::media::after_patch(!row_hooks.after_patch.is_empty(), split, media);
     }
     if routed {
         let win_runtime = crate::route_window::runtime(plan, census, data_module);
@@ -962,11 +962,6 @@ pub(crate) fn script(
         .unwrap_or_default();
     if split {
         row_hooks.record.push_str("routeSplitRemember(node,row);");
-        row_hooks.after_patch = crate::media::after_patch(
-            !row_hooks.after_patch.is_empty(),
-            true,
-            plan.facts.media.enabled(),
-        );
         let runtime = crate::routes::split::runtime_for(
             plan,
             development,

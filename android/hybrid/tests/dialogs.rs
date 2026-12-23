@@ -1200,8 +1200,10 @@ fn android_dialog_source_contracts_p9_selection_and_line_caps_hold() {
     assert!(real.contains("builder.setPositiveButton(act.title, null)"));
     assert!(real.contains("builder.setNeutralButton(act.title, null)"));
     assert!(real.contains("btn.setOnClickListener {"));
-    // 2. Prompt AlertDialogs host only prompt fields via syncPromptDialogFields (no duplicate alert canvas).
-    assert!(real.contains("syncPromptDialogFields"));
+    // Android decides whether the alert can use the IME when it installs its content.
+    let alert = real.split_once("private fun presentAlert(").unwrap().1;
+    let (before_show, _) = alert.split_once("dialog.show()").unwrap();
+    assert!(before_show.contains("syncPromptDialogFields("));
     assert!(field_kt.contains("fun syncPromptDialogFields("));
     // 3. Disabled destructive buttons use ColorStateList + alpha dimming.
     assert!(real.contains("destructiveButtonColorStateList()"));

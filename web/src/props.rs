@@ -657,14 +657,7 @@ fn material(plan: Option<&Plan>, value: Option<&str>) -> Result<bool, String> {
         _ => return Err("backgroundMaterial needs glass, regular, sidebar or none".into()),
     }
     if let Some(plan) = plan {
-        plan.facts.part_rules.borrow_mut().insert(
-            concat!(
-                "[data-exact-material=blur]{backdrop-filter:blur(20px) saturate(150%)}",
-                "@media(prefers-reduced-transparency:reduce),(forced-colors:active){",
-                "[data-exact-material=blur]{background-color:Canvas!important;backdrop-filter:none!important}}"
-            )
-            .into(),
-        );
+        plan.facts.material_blur.set(true);
     }
     Ok(true)
 }
@@ -681,11 +674,8 @@ fn attribute_with_plan(
         return Ok(String::new());
     }
     if id == PropId::BackgroundMaterial {
-        return Ok(if material(plan, value.as_str())? {
-            r#" data-exact-material="blur""#.into()
-        } else {
-            String::new()
-        });
+        let blur = material(plan, value.as_str())?;
+        return Ok(pick(blur, r#" data-exact-material="blur""#).into());
     }
     if id == PropId::Dataset {
         let data: std::collections::BTreeMap<String, String> = serde_json::from_str(
@@ -1000,7 +990,7 @@ pub(crate) fn expression_scoped(
         let (paint, _) = crate::expr::finite(plan, code, scope, &mut |value| {
             let blur = material(Some(plan), value.as_str())?;
             has_blur |= blur;
-            Ok(if blur { "'blur'" } else { "'none'" }.into())
+            Ok(choose(blur, "'blur'", "'none'").into())
         })?;
         // Live attributes must clear the previous material when its branch stops matching.
         return Ok(if has_blur {

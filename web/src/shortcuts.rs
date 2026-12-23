@@ -24,8 +24,7 @@ pub(crate) fn publish(policy: &Policy, page: &mut Page) {
     let flags = crate::sanitize::escape_inline_script(&serde_json::to_string(policy).unwrap());
     page.html.push_str("<script>{const policy=");
     page.html.push_str(&flags);
-    page.html.push(';');
-    page.html.push_str(include_str!("shortcuts.js"));
-    page.html.push_str("}</script>");
+    page.html
+        .push_str(concat!(";", include_str!("shortcuts.js"), "}</script>"));
     page.has_inline_script = true;
 }

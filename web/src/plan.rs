@@ -250,6 +250,7 @@ pub(crate) struct Facts {
     dialog_arguments: Cell<Option<Box<Facts>>>,
     pub(crate) dialog_copies: OnceCell<Arc<[crate::projection::props::idref::ComponentCopy]>>,
     pub(crate) part_rules: RefCell<BTreeSet<String>>,
+    pub(crate) material_blur: Cell<bool>,
     pub(crate) focus_arms: RefCell<BTreeMap<RegionsId, Option<crate::focus::Mount>>>,
     pub(crate) dialog_row_ids: RefCell<BTreeMap<usize, String>>,
     pub(crate) dialog_row_handlers: RefCell<BTreeSet<u32>>,

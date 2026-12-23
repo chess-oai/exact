@@ -29,7 +29,8 @@ component App:
   view:
     main navigationKey=top(nav).id.toString() navigate=follow:
       for it in items key=it:
-        text it padding=12 color="#1c1917" font-size=15
+        column backgroundMaterial=(items.length > 4 ? "glass" : "none"):
+          text it padding=12 color="#1c1917" font-size=15
       button "Add" press=add
 "##;
     let (_temp, mut request) = regressions_tests::fixture(source);
@@ -49,6 +50,7 @@ component App:
     assert_eq!(path, &format!("assets/session.{}.js", &digest[..12]));
     let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
     assert!(html.contains(&format!(r#"src="/{path}""#)));
+    assert!(html.contains("[data-exact-material=blur]"));
 }
 
 #[test]

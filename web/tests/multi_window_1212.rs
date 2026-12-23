@@ -242,6 +242,21 @@ fn fixed_split_selects_only_its_list_and_authored_inertness() {
 }
 
 #[test]
+fn an_adaptive_list_keeps_focus_when_a_detail_opens() {
+    let source = include_str!("routes/declared-split.contract")
+        .replace(
+            r#"tab home "/" "#,
+            r#"tab home "/" split width=280 minWidth=600 "#,
+        )
+        .replace(
+            "navigationSplit=280",
+            r#"navigationSplit=(label == "initial" ? "none" : "collapsed")"#,
+        );
+    let (_, site) = build_site("adaptive-list", &source);
+    assert!(site.contains("[data-route-top=false]:not([data-route-list]) *"));
+}
+
+#[test]
 fn declarative_split_emits_mobile_first_per_minwidth_foldable_rtl_and_empty_placeholder() {
     let split_app = r#"
 routes nav

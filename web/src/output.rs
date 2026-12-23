@@ -72,7 +72,13 @@ pub(crate) fn inert_patch(plan: &Plan, control_end: bool, split: bool) -> (&'sta
     } else {
         ("", "!!row.inert")
     };
-    let patch = format!("if(row.inert!==undefined){{const inert={expr};if(node.inert!==inert){{node.inert=inert;{tab}{snap}{end}}}}}");
+    // The split commit owns visible lists. Making one inert mid-patch can
+    // flush layout before the detail regains its width and clamp its scroll.
+    let outside_list = pick(
+        split && !plan.route_splits.is_empty(),
+        "&&!routeSplitPanes.includes(node)",
+    );
+    let patch = format!("if(row.inert!==undefined{outside_list}){{const inert={expr};if(node.inert!==inert){{node.inert=inert;{tab}{snap}{end}}}}}");
     (guard, patch)
 }
 

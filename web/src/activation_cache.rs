@@ -70,7 +70,7 @@ struct ActivationOutput {
 }
 
 // Replay enables the flags captured for this script and preserves earlier selections.
-type ScriptFlags<T> = [T; 20];
+type ScriptFlags<T> = [T; 21];
 
 fn script_flags(facts: &Facts) -> ScriptFlags<&Cell<bool>> {
     [
@@ -90,6 +90,7 @@ fn script_flags(facts: &Facts) -> ScriptFlags<&Cell<bool>> {
         &facts.embed_non_doc,
         &facts.dynamic_setter,
         &facts.transition_css,
+        &facts.material_blur,
         &facts.container_units,
         &facts.emitted_press_haptic,
         &facts.scoped_dialog,
@@ -356,7 +357,7 @@ mod tests {
                 "    tab = t\n",
                 "  view\n",
                 "    column navigationKey=`${{cur.id}}` navigate=follow padding=16 background-color=\"#ffffff\"\n",
-                "      header padding=12 background-color=\"#f8fafc\"\n",
+                "      header padding=12 background-color=\"#f8fafc\" backgroundMaterial=(tab == \"a\" ? \"sidebar\" : \"regular\")\n",
                 "        link href=path(\"home\")\n",
                 "          text \"Home\"\n",
                 "        input type=\"text\" value=q input=editQ aria-label=\"Search\" padding=8\n",
@@ -386,19 +387,11 @@ mod tests {
             ),
             items = items,
         );
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("app");
-        std::fs::create_dir_all(&app).unwrap();
-        std::fs::write(
-            app.join("app.json"),
-            r#"{"name":"Docs","app":{"id":"test.docs.cache","name":"Docs"}}"#,
-        )
-        .unwrap();
-        std::fs::write(app.join("app.contract"), &src).unwrap();
+        let (dir, fixture) = crate::regressions_tests::fixture(&src);
 
         let prepare = |out: &str, census: &mut Census| {
             prepare_for(
-                &crate::tests::options(&app, &dir.path().join(out)),
+                &crate::tests::options(&fixture.app, &dir.path().join(out)),
                 census,
                 None,
                 ColdEntries::Automatic,

@@ -5,19 +5,18 @@
 
 use exact_apple_tool::admit::admit_ios_plan;
 use exact_apple_tool::build::{self, Options, SCROLL_EDGE_HOOKS};
-use exact_apple_tool::root;
 use exact_apple_tool::simulator::Simulator;
+use exact_apple_tool::{root, run};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn sim_sdk() -> String {
-    let out = Command::new("xcrun")
-        .args(["--sdk", "iphonesimulator", "--show-sdk-path"])
-        .output()
-        .expect("xcrun --sdk iphonesimulator --show-sdk-path");
-    assert!(out.status.success());
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    run(
+        "xcrun",
+        &["--sdk", "iphonesimulator", "--show-sdk-path"].map(String::from),
+    )
+    .unwrap()
 }
 
 fn sim_target() -> String {
@@ -411,6 +410,11 @@ const PROBE_HARNESS_SWIFT: &str = r#"
 import Foundation
 import UIKit
 
+// Mount a native field through the same hook as a generated multiline input.
+@MainActor func selectedViewType(_: SessionView, _ node: ExactSceneNode) -> UIView.Type? {
+  node.kind == SceneKind.field.rawValue ? UITextView.self : nil
+}
+
 @_silgen_name("test_scene_configure")
 func test_scene_configure(
   _ tableScrollEdge: UInt32,
@@ -502,24 +506,27 @@ struct ScrollEdgeProbe {
       fputs("FAIL: expected iOS 26+ simulator runtime\n", stderr)
       exit(1)
     }
+    run(.soft)
+    run(.automatic)
+    print("IOS_SCROLL_EDGE_PASSED")
+  }
 
+  @available(iOS 26.0, *)
+  @MainActor static func run(_ normal: UIScrollEdgeEffect.Style) {
     func checkUniform(
-      _ s: UIScrollView,
-      style expectedStyle: UIScrollEdgeEffect.Style,
-      hidden expectedHidden: Bool,
-      label: String
+      _ scroll: UIScrollView, _ style: UIScrollEdgeEffect.Style, _ label: String, hidden: Bool = false
     ) {
-      let edges: [(String, UIScrollEdgeEffect)] = [
-        ("top", s.topEdgeEffect),
-        ("right", s.rightEdgeEffect),
-        ("bottom", s.bottomEdgeEffect),
-        ("left", s.leftEdgeEffect),
+      let names: [UIScrollEdgeEffect.Style: String] = [.soft: "soft", .automatic: "automatic", .hard: "hard"]
+      let edges = [
+        ("top", scroll.topEdgeEffect),
+        ("right", scroll.rightEdgeEffect),
+        ("bottom", scroll.bottomEdgeEffect),
+        ("left", scroll.leftEdgeEffect),
       ]
-      for (name, edge) in edges {
-        require(
-          edge.style == expectedStyle && edge.isHidden == expectedHidden,
-          "\(label): \(name) expected style=\(expectedStyle) hidden=\(expectedHidden), got style=\(edge.style) hidden=\(edge.isHidden)"
-        )
+      for (side, edge) in edges {
+        let actual = names[edge.style] ?? "unknown"
+        require(edge.style == style, "\(label): \(side) expected \(names[style, default: "unknown"]), got \(actual)")
+        require(edge.isHidden == hidden, "\(label): \(side) expected hidden=\(hidden)")
       }
     }
 
@@ -532,118 +539,110 @@ struct ScrollEdgeProbe {
       SceneArray.scrolledges.rawValue
     )
 
-    // Root box (1) + scrollA (10, soft) + scrollB (11, hard) + plain box (12, UITextView probe).
     test_scene_set_node(1, 1, SceneKind.box.rawValue, 0, 0, 0, 390, 844, -1, SceneRole.none.rawValue)
     test_scene_set_node(10, 1, SceneKind.scroll.rawValue, SceneFlag.scrolls, 0, 0, 390, 300, 1, SceneRole.none.rawValue)
     test_scene_set_node(11, 1, SceneKind.scroll.rawValue, SceneFlag.scrolls, 0, 300, 390, 300, 1, SceneRole.none.rawValue)
-    test_scene_set_node(12, 1, SceneKind.box.rawValue, 0, 0, 600, 390, 120, 1, SceneRole.none.rawValue)
+    test_scene_set_node(12, 1, SceneKind.field.rawValue, 0, 0, 600, 390, 120, 1, SceneRole.none.rawValue)
+    test_scene_set_node(15, 1, SceneKind.scroll.rawValue, SceneFlag.scrolls, 0, 720, 390, 100, 1, SceneRole.none.rawValue)
     test_scene_set_scroll_edge(10, 1) // soft
     test_scene_set_scroll_edge(11, 2) // hard
-    commit(revision: 1, whole: true, nodes: [1, 10, 11, 12], edges: [10, 11])
+    commit(revision: 1, whole: true, nodes: [1, 10, 11, 12, 15], edges: [10, 11])
 
     let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
     let session = SessionView(frame: window.bounds, identity: 1, openAtCreation: false)
+    if normal == .soft { ScrollEdgeHost.useSoftDefaults(on: session) }
     session.session = exact_session_create(nil, 0, 1, 390, 844, 17, measureText, nil)
     window.addSubview(session)
     func takeAndAck() {
       session.take()
       RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     }
+    func applyEdge(_ id: UInt32, effect: UInt32? = nil, revision: UInt64) {
+      if let effect { test_scene_set_scroll_edge(id, effect) }
+      commit(revision: revision, whole: false, edges: [id])
+      takeAndAck()
+    }
+    func checkTracked(_ id: UInt32, _ tracked: Bool) {
+      require(ScrollEdgeHost.attached(to: session)?.isTracking(id) == tracked,
+        "expected tracking of node \(id) to be \(tracked)")
+    }
     takeAndAck()
 
     guard let scrollA = session.views[10] as? UIScrollView,
-      let scrollB = session.views[11] as? UIScrollView
+      let scrollB = session.views[11] as? UIScrollView,
+      let textView = session.views[12] as? UITextView,
+      let unstyled = session.views[15] as? UIScrollView
     else {
-      fputs("FAIL: SessionView did not mount UIScrollView for scroll nodes 10 and 11\n", stderr)
+      fputs("FAIL: SessionView did not mount all three lists and the field\n", stderr)
       exit(1)
     }
 
-    // 1. Initial apply via real ApplierApply -> scrollEdgeFaceHook -> ScrollEdgeHost
-    checkUniform(scrollA, style: .soft, hidden: false, label: "initial-soft")
-    checkUniform(scrollB, style: .hard, hidden: false, label: "initial-hard")
-    require(ScrollEdgeHost.attached(to: session)?.isTracking(10) == true, "node 10 must be tracked")
-    require(ScrollEdgeHost.attached(to: session)?.isTracking(11) == true, "node 11 must be tracked")
+    checkUniform(scrollA, .soft, "initial-soft")
+    checkUniform(scrollB, .hard, "initial-hard")
+    checkUniform(unstyled, normal, "unstyled-new-list")
+    checkTracked(10, true)
+    checkTracked(11, true)
 
-    // 2. UITextView exclusion + active-set hygiene (UITextView subclasses UIScrollView)
-    let textView = UITextView(frame: CGRect(x: 0, y: 600, width: 390, height: 120))
-    session.views[12] = textView
-    test_scene_set_scroll_edge(12, 2)
-    commit(revision: 2, whole: false, edges: [12])
-    takeAndAck()
-    checkUniform(textView, style: .automatic, hidden: false, label: "textview-untouched")
-    require(
-      ScrollEdgeHost.attached(to: session)?.isTracking(12) == false,
-      "UITextView must never be inserted into ScrollEdgeHost.active"
-    )
+    // A list override cannot set a field's edges. An embedder can supply a default.
+    checkUniform(textView, normal, "new field")
+    textView.text = "draft"
+    textView.selectedRange = NSRange(location: 1, length: 2)
+    applyEdge(12, effect: 2, revision: 2)
+    checkUniform(textView, normal, "field default")
+    require(textView.selectedRange == NSRange(location: 1, length: 2), "keep field selection")
+    checkTracked(12, normal == .soft)
+    let recycled = UITextView()
+    recycled.leftEdgeEffect.style = .hard
+    resetRecycledScrollEdge(session, 99, recycled)
+    require(recycled.leftEdgeEffect.style == (normal == .soft ? .automatic : .hard), "field reuse")
 
-    // 3. Incremental update: scrollA soft (1) -> hard (2) -> none (3)
-    test_scene_set_scroll_edge(10, 2)
-    commit(revision: 3, whole: false, edges: [10])
-    takeAndAck()
-    checkUniform(scrollA, style: .hard, hidden: false, label: "update-hard")
+    applyEdge(10, effect: 2, revision: 3)
+    checkUniform(scrollA, .hard, "update-hard")
 
-    test_scene_set_scroll_edge(10, 3)
-    commit(revision: 4, whole: false, edges: [10])
-    takeAndAck()
-    checkUniform(scrollA, style: .automatic, hidden: true, label: "update-none")
+    applyEdge(10, effect: 3, revision: 4)
+    checkUniform(scrollA, .automatic, "update-none", hidden: true)
 
-    // 4. Toggle back to automatic (Table::ScrollEdge removal via real ApplierApply)
     test_scene_clear_scroll_edge(10)
     commit(revision: 5, whole: false, removals: [(.scrolledge, 10)])
     takeAndAck()
-    checkUniform(scrollA, style: .automatic, hidden: false, label: "row-removal-reset")
-    require(
-      ScrollEdgeHost.attached(to: session)?.isTracking(10) == false,
-      "node 10 must be removed from active on automatic reset"
-    )
+    checkUniform(scrollA, normal, "row-removal-reset")
+    checkTracked(10, normal == .soft)
 
-    // 5. Departing navigation view: keepingDisplay: true removes from active without mutating effects
-    test_scene_set_scroll_edge(10, 2)
-    commit(revision: 6, whole: false, edges: [10])
-    takeAndAck()
-    checkUniform(scrollA, style: .hard, hidden: false, label: "before-departing-retire")
+    // Keep the outgoing appearance until the next list reuses this view.
+    applyEdge(10, effect: 2, revision: 6)
+    checkUniform(scrollA, .hard, "before-departing-retire")
     retireScrollEdgeHook(session, 10, scrollA, true)
-    require(
-      ScrollEdgeHost.attached(to: session)?.isTracking(10) == false,
-      "departing view must be removed from active"
-    )
-    checkUniform(scrollA, style: .hard, hidden: false, label: "departing-keeps-effect")
+    checkTracked(10, false)
+    checkUniform(scrollA, .hard, "departing-keeps-effect")
 
-    // 6. Row recycle restores defaults cleanly
     resetRecycledScrollEdge(session, 10, scrollA)
-    checkUniform(scrollA, style: .automatic, hidden: false, label: "after-recycle")
+    checkUniform(scrollA, .automatic, "after-recycle")
 
-    // 7. Non-departing node removal via real ApplierApply -> retireScrollEdgeHook(..., false)
+    // Non-departing node removal via real ApplierApply -> retireScrollEdgeHook(..., false)
     test_scene_remove_node(11)
     commit(revision: 7, whole: false, removals: [(.node, 11)])
     takeAndAck()
-    checkUniform(scrollB, style: .automatic, hidden: false, label: "after-node-removal")
-    require(
-      ScrollEdgeHost.attached(to: session)?.isTracking(11) == false,
-      "removed node 11 must leave active set"
-    )
+    checkUniform(scrollB, .automatic, "after-node-removal")
+    checkTracked(11, false)
 
     // The logical soft side beats physical hard on the left only in LTR.
     scrollA.semanticContentAttribute = .forceLeftToRight
     test_scene_edges(10, 20, 9, 33)
-    commit(revision: 8, whole: false, edges: [10])
-    takeAndAck()
+    applyEdge(10, revision: 8)
     require(scrollA.topEdgeEffect.style == .hard && scrollA.topEdgeEffect.isHidden, "hidden hard top")
     require(scrollA.leftEdgeEffect.style == .soft && !scrollA.leftEdgeEffect.isHidden, "logical start")
-    require(scrollA.rightEdgeEffect.style == .automatic && scrollA.rightEdgeEffect.isHidden, "logical end")
+    require(scrollA.rightEdgeEffect.style == normal && scrollA.rightEdgeEffect.isHidden, "logical end")
     require(scrollA.bottomEdgeEffect.style == .soft && !scrollA.bottomEdgeEffect.isHidden, "soft bottom")
     scrollA.semanticContentAttribute = .forceRightToLeft
     test_scene_edges(10, 20, 9, 32)
-    commit(revision: 9, whole: false, edges: [10])
-    takeAndAck()
+    applyEdge(10, revision: 9)
     require(scrollA.topEdgeEffect.style == .hard && !scrollA.topEdgeEffect.isHidden, "show without restyling")
     require(scrollA.leftEdgeEffect.style == .hard && scrollA.leftEdgeEffect.isHidden, "RTL end")
     require(scrollA.rightEdgeEffect.style == .soft && !scrollA.rightEdgeEffect.isHidden, "RTL start")
     test_scene_edges(10, 0, 0, 4)
-    commit(revision: 10, whole: false, edges: [10])
-    takeAndAck()
-    require(scrollA.bottomEdgeEffect.style == .automatic && scrollA.bottomEdgeEffect.isHidden, "hidden only")
-    require(scrollA.leftEdgeEffect.style == .automatic && !scrollA.leftEdgeEffect.isHidden, "clear previous sides")
+    applyEdge(10, revision: 10)
+    require(scrollA.bottomEdgeEffect.style == normal && scrollA.bottomEdgeEffect.isHidden, "hidden only")
+    require(scrollA.leftEdgeEffect.style == normal && !scrollA.leftEdgeEffect.isHidden, "clear previous sides")
 
     // An element's frame can be relative to a layout-only box. The native
     // content inset and the safe edge already paid by padding each count once.
@@ -696,17 +695,15 @@ struct ScrollEdgeProbe {
       require(scrollA.contentOffset.y == 500 + CGFloat(offset) - 14, "signed offset in the row")
     }
 
-    // 8. SessionView.dispose() -> closeScrollEdgeHost resets active views and detaches host (P12)
-    test_scene_set_scroll_edge(10, 1)
-    commit(revision: 12, whole: false, edges: [10])
-    takeAndAck()
-    checkUniform(scrollA, style: .soft, hidden: false, label: "before-dispose")
+    // SessionView.dispose() -> closeScrollEdgeHost resets active views and detaches host (P12)
+    applyEdge(10, effect: 1, revision: 12)
+    checkUniform(scrollA, .soft, "before-dispose")
     require(ScrollEdgeHost.attached(to: session) != nil, "host must be attached before dispose")
     session.dispose()
     require(ScrollEdgeHost.attached(to: session) == nil, "SessionView.dispose must detach ScrollEdgeHost")
-    checkUniform(scrollA, style: .automatic, hidden: false, label: "after-dispose-reset")
-
-    print("IOS_SCROLL_EDGE_PASSED")
+    checkUniform(scrollA, .automatic, "after-dispose-reset")
+    checkUniform(unstyled, .automatic, "release-default")
+    checkUniform(textView, .automatic, "release field")
   }
 }
 "#;
@@ -835,43 +832,45 @@ fn compile_real_session_probe(dir: &Path, name: &str, host_swift: &Path) -> Path
 #[ignore = "requires macOS iOS Simulator runtime"]
 fn ios_scroll_edge_host_runtime_probe_on_simulator() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let prod_host = root().join("apple/scroll-edge/ScrollEdgeHost.swift");
-    let host_src = fs::read_to_string(&prod_host).expect("read ScrollEdgeHost.swift");
+    let host = root().join("apple/scroll-edge/ScrollEdgeHost.swift");
+    let original = fs::read_to_string(&host).unwrap();
+    let prod = compile_real_session_probe(tmp.path(), "production", &host);
+    let controls = [
+        (
+            "host.retire(id, scroll, keepingDisplay: false)",
+            "row-removal-reset",
+        ),
+        ("ensure(on: view).softDefault = true", "unstyled-new-list"),
+    ]
+    .map(|(omit, label)| {
+        assert_eq!(original.matches(omit).count(), 1, "W1 mutation for {label}");
+        let broken = tmp.path().join("Mutant.swift");
+        fs::write(&broken, original.replace(omit, "")).unwrap();
+        (
+            compile_real_session_probe(tmp.path(), label, &broken),
+            label,
+        )
+    });
 
-    // Compile real SessionView + generated Scene.swift + ScrollEdgeHost.swift probe.
-    let prod_bin = compile_real_session_probe(tmp.path(), "ios_scroll_edge_probe", &prod_host);
-
-    // W1 negative control: dropping the row-removal reset MUST fail the simulator probe.
-    let broken_src = host_src.replacen("      applyEffect(nil, to: scroll)", "", 1);
-    assert_ne!(
-        broken_src, host_src,
-        "W1 anchor for row-removal reset must exist in ScrollEdgeHost.swift"
-    );
-    let broken_host = tmp.path().join("BrokenScrollEdgeHost.swift");
-    fs::write(&broken_host, &broken_src).unwrap();
-    let broken_bin =
-        compile_real_session_probe(tmp.path(), "ios_scroll_edge_broken_probe", &broken_host);
-
-    let mut sim = Simulator::fresh_named("scroll-edge").expect("owned scroll-edge simulator");
-    let prod_out = sim.run_probe(&prod_bin).expect("run scroll-edge probe");
-    let stdout = String::from_utf8_lossy(&prod_out.stdout);
-    let stderr = String::from_utf8_lossy(&prod_out.stderr);
-    let broken_out = sim.run_probe(&broken_bin).expect("run row-removal control");
-    let broken_stderr = String::from_utf8_lossy(&broken_out.stderr);
+    let mut sim = Simulator::fresh_named("scroll-edge").expect("owned simulator");
+    let production = sim.run_probe(&prod);
+    let results = controls.map(|(bin, label)| (sim.run_probe(&bin), label));
     sim.delete().expect("delete scroll-edge simulator");
 
+    let output = production.expect("run production probe");
     assert!(
-        prod_out.status.success() && stdout.contains("IOS_SCROLL_EDGE_PASSED"),
-        "iOS scroll-edge runtime probe failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("IOS_SCROLL_EDGE_PASSED"),
+        "{output:?}"
     );
-    assert!(
-        !broken_out.status.success(),
-        "W1 negative control without row-removal reset MUST fail"
-    );
-    assert!(
-        broken_stderr.contains("row-removal-reset"),
-        "unexpected W1 stderr: {broken_stderr}"
-    );
+    for (r, label) in results {
+        let output = r.expect(label);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(label),
+            "expected {label}: {output:?}"
+        );
+    }
 }
 
 fn count_matching_lines(text: &str, needle: &str) -> usize {
@@ -881,20 +880,12 @@ fn count_matching_lines(text: &str, needle: &str) -> usize {
 fn read_product_symbols(product: &build::Product) -> (String, String) {
     let symbols_txt = fs::read_to_string(product.bundle.parent().unwrap().join("symbols.txt"))
         .expect("read pre-strip nm symbols.txt emitted by swift_link");
-    let nm_out = Command::new("xcrun")
-        .args(["nm", product.executable.to_str().unwrap()])
-        .output()
-        .expect("xcrun nm");
-    assert!(
-        nm_out.status.success(),
-        "nm failed on {}: {}",
-        product.executable.display(),
-        String::from_utf8_lossy(&nm_out.stderr)
-    );
-    (
-        symbols_txt,
-        String::from_utf8_lossy(&nm_out.stdout).into_owned(),
+    let nm = run(
+        "xcrun",
+        &["nm".into(), product.executable.to_str().unwrap().to_owned()],
     )
+    .unwrap();
+    (symbols_txt, nm)
 }
 
 #[test]

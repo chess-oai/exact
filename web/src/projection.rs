@@ -486,6 +486,13 @@ pub(crate) fn project_plan<'p>(
     page.control_needs = crate::control::needs(plan, map, context.app);
     page.animation_style = crate::keyframes::stylesheet(plan);
     page.part_style = plan.facts.part_rules.borrow().iter().cloned().collect();
+    if plan.facts.material_blur.get() {
+        page.part_style.push_str(concat!(
+            "[data-exact-material=blur]{backdrop-filter:blur(20px) saturate(150%)}",
+            "@media(prefers-reduced-transparency:reduce),(forced-colors:active){",
+            "[data-exact-material=blur]{background-color:Canvas!important;backdrop-filter:none!important}}"
+        ));
+    }
     // Authored display can override the browser's closed-dialog style.
     if plan.view_nodes().any(|(_, node)| {
         props::dialog(plan, &node) && crate::mode::style(plan, &node, StyleId::Display).is_some()

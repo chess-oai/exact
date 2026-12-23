@@ -21,6 +21,8 @@ function claim(event) {
   const target = event.target;
   if (!(target instanceof Element) || !root.contains(target) && target !== document.body && target !== document.documentElement) return;
   const plain = !(event.ctrlKey || event.altKey || event.metaKey || event.shiftKey);
+  if (plain && event.key === 'Escape' && 'popover' in root &&
+      [...document.querySelectorAll(':popover-open')].some(panel => panel.popover !== 'manual')) return;
   const field = target.isContentEditable || target.closest('input,textarea,select');
   const native = target.closest('button,summary,a[href],[role=button]');
   if (plain && native && native !== pointerFocus &&
