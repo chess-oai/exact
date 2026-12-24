@@ -979,7 +979,19 @@ fn engine<C: crate::Sources>(
 }
 
 /// A complete, top-down CPU frame retained for repaint.
-pub struct Bitmap(Frame);
+pub struct Bitmap {
+    frame: Frame,
+    #[cfg(feature = "titlebar")]
+    caption: Option<crate::titlebar::Cutout>,
+}
+
+#[cfg(feature = "titlebar")]
+impl Bitmap {
+    /// Follow the live caption even while repainting an older frame.
+    pub fn reserve_caption(&mut self, cutout: &crate::titlebar::Cutout) {
+        self.caption = Some(cutout.clone());
+    }
+}
 
 impl TryFrom<Frame> for Bitmap {
     type Error = String;
@@ -992,7 +1004,11 @@ impl TryFrom<Frame> for Bitmap {
         {
             return Err("expected a full CPU frame".into());
         }
-        Ok(Self(frame))
+        Ok(Self {
+            frame,
+            #[cfg(feature = "titlebar")]
+            caption: None,
+        })
     }
 }
 
@@ -1003,7 +1019,12 @@ impl TryFrom<Frame> for Bitmap {
 pub unsafe fn paint_window(hwnd: HWND, bitmap: Option<&Bitmap>) {
     let mut paint = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut paint);
-    if let Some(Bitmap(frame)) = bitmap {
+    if let Some(bitmap) = bitmap {
+        #[cfg(feature = "titlebar")]
+        if let Some(caption) = &bitmap.caption {
+            caption.clear(dc);
+        }
+        let frame = &bitmap.frame;
         let (w, h) = (frame.width, frame.height);
         let pixels = frame.pixels.as_ptr().cast();
         let info = info(frame);

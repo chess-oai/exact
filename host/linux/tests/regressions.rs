@@ -333,6 +333,46 @@ fn seeded_text_alignment_places_ink_in_the_requested_third() {
 }
 
 #[test]
+fn a_toolbar_and_panel_share_a_backdrop_only_when_enabled() {
+    use exact_linux::paint::{paint_native, Native, Surface};
+    struct Toolbar(u32);
+    impl Native for Toolbar {
+        fn is_backdrop(&self, node: u32) -> bool {
+            self.0 == node
+        }
+    }
+    let host = support::boot(
+        r##"component App:
+  view:
+    column width=16 height=10 background-color="#101820":
+      column position="absolute" left=0 top=0 width=4 height=10 testId="panel"
+      column position="absolute" left=4 top=0 width=12 height=3 testId="bar":
+        column width=2 height=2 background-color="#00ff00"
+"##,
+        (16, 10),
+    );
+    let mut native = Toolbar(host.find("bar").unwrap());
+    let mut draw = |backdrop| {
+        paint_native(
+            &host.view(),
+            Surface {
+                backdrop,
+                dark: false,
+            },
+            &mut native,
+        )
+        .frame
+    };
+    let opaque = draw(None);
+    let glass = draw(host.find("panel"));
+    assert_eq!(opaque.pixel(8, 1), Some(0xff10_1820));
+    assert_eq!(glass.pixel(1, 8), Some(0));
+    assert_eq!(glass.pixel(8, 1), Some(0));
+    assert_eq!(glass.pixel(4, 1), Some(0xff00_ff00));
+    assert_eq!(glass.pixel(8, 3), Some(0xff10_1820));
+}
+
+#[test]
 fn seeded_backdrop_follows_the_visible_node_before_tint_and_ink() {
     use exact_linux::paint::{paint, paint_native, Surface};
 

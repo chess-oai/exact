@@ -108,7 +108,8 @@ These are the system interface's own rules, from its guide to writing an app (`d
     across two windows, resize and expose. Resolve a native editor's
     dark Field and FieldText roles inside its local colour scheme.
     For a compositor backdrop, the presenter names a box in the current revision.
-    Clear only the visible pixels of that box in paint order. Its children
+    Clear its visible pixels and those of any additional boxes the presenter
+    selects with `Native::is_backdrop`, in paint order. Its children
     and later siblings blend over transparent black. Store premultiplied
     channels and preserve coverage through focus inversion and scaling.
     The ordinary display stays opaque. Compare a single walk against black

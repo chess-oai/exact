@@ -333,6 +333,11 @@ impl Label<'_> {
 }
 
 pub trait Native {
+    /// Additional visible boxes that expose the same system backdrop as the panel.
+    fn is_backdrop(&self, _node: u32) -> bool {
+        false
+    }
+
     /// Mark focus on an authored face after its contents have reached the frame.
     fn focus(&self, frame: &mut Frame, rect: Rect, radii: Radii, clip: Clip, _palette: Palette) {
         frame.invert(rect, radii, clip);
@@ -669,8 +674,11 @@ fn node<'scene, const HARDWARE: bool>(
             native,
         );
     }
-    if from.surface.is_some_and(|s| s.backdrop == Some(id))
-        && kind == Kind::Box
+    if kind == Kind::Box
+        && from
+            .surface
+            .and_then(|s| s.backdrop)
+            .is_some_and(|panel| panel == id || native.is_backdrop(id))
         && !delegated
         && alpha != 0
     {
