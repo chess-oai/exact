@@ -111,10 +111,7 @@ impl Cutout {
         if self.0.color.swap(color, Ordering::Relaxed) == color {
             return;
         }
-        if color != DWMWA_COLOR_NONE {
-            let [r, g, b, _] = color.to_le_bytes();
-            let light = 5 * u32::from(g) + 2 * u32::from(r) + u32::from(b) > 8 * 128;
-            let dark = u32::from(!light);
+        if let Some(dark) = surface::dark(color) {
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -326,12 +323,12 @@ unsafe fn border(dpi: u32) -> i32 {
     GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
 }
 
-unsafe fn extend(hwnd: HWND, (left, top): (i32, i32)) -> bool {
+unsafe fn extend(hwnd: HWND, requested: (i32, i32)) -> bool {
     let mut margins = MARGINS::default();
     if captioned(hwnd) {
         let dpi = GetDpiForWindow(hwnd);
-        margins.cxLeftWidth = left.max(0);
-        margins.cyTopHeight = top.max(border(dpi) + GetSystemMetricsForDpi(SM_CYCAPTION, dpi));
+        let buttons = border(dpi) + GetSystemMetricsForDpi(SM_CYCAPTION, dpi);
+        (margins.cxLeftWidth, margins.cyTopHeight) = surface::margins(requested, buttons);
     }
     DwmExtendFrameIntoClientArea(hwnd, &margins) >= 0
 }

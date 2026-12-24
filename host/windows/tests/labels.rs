@@ -285,6 +285,50 @@ mod native {
     }
 
     #[test]
+    fn direct_labels_share_the_backdrop_and_leave_owned_fields_to_the_editor() {
+        use display::paint::Surface;
+        use exact_windows::{Host, Labels};
+        let plan = contract::compile(
+            r##"component App:
+  view:
+    column width=120 height=48 background-color="#123456":
+      row width=120 height=8:
+        box width=8 height=8 testId="panel"
+        box width=8 height=8 testId="toolbar"
+        box width=8 height=8 backgroundMaterial="selection"
+        box width=8 height=8 backgroundMaterial="selection" color-scheme="dark"
+      input placeholder="Edit" aria-label="Note" width=120 height=40
+"##,
+        )
+        .unwrap();
+        let mut host: Host = Host::boot(plan, "/", (), (), (120, 48)).unwrap();
+        host.frame().unwrap();
+        let mut labels = Labels::new().unwrap();
+        let surface = Surface {
+            backdrop: Some(host.find("panel").unwrap()),
+            dark: false,
+        };
+        labels.toolbar = Some(host.find("toolbar").unwrap());
+        labels.selection_fills = [Some(0x1122_33ff), Some(0x4050_60ff)];
+        let view = host.view();
+        let drawn = labels.paint_view(&view, surface).unwrap().frame;
+        assert_eq!(drawn.pixel(4, 4), Some(0));
+        assert_eq!(drawn.pixel(12, 4), Some(0));
+        assert_eq!(drawn.pixel(20, 4), Some(0xff11_2233));
+        assert_eq!(drawn.pixel(28, 4), Some(0xff40_5060));
+        assert_eq!(drawn.pixel(36, 4), Some(0xff12_3456));
+
+        labels.owns_edit = |_, _| true;
+        let owned = labels.paint_view(&view, Surface::default()).unwrap().frame;
+        assert_eq!(owned.pixel(12, 4), Some(0xff12_3456));
+        let field = |frame: &display::Frame| {
+            (10..46).any(|y| (4..116).any(|x| frame.pixel(x, y) != frame.pixel(110, y)))
+        };
+        assert!(field(&drawn));
+        assert!(!field(&owned));
+    }
+
+    #[test]
     fn seeded_native_ink_preserves_coverage_over_a_backdrop() {
         use display::paint::{paint_native, Surface};
         use exact_windows::{Host, Labels};

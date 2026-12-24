@@ -11,3 +11,16 @@ pub(super) fn tint(frame: &display::Frame, width: u32, reserved: u32) -> Option<
     let [alpha, r, g, b] = frame.pixel(x as i32, 0)?.to_be_bytes();
     (alpha == 255).then(|| u32::from_le_bytes([r, g, b, 0]))
 }
+
+pub(super) fn dark(color: u32) -> Option<u32> {
+    // DWM's default and transparent sentinels are not RGB colours.
+    let [r, g, b, 0] = color.to_le_bytes() else {
+        return None;
+    };
+    let light = 5 * u32::from(g) + 2 * u32::from(r) + u32::from(b) > 8 * 128;
+    Some(u32::from(!light))
+}
+
+pub(super) fn margins((left, top): (i32, i32), buttons: i32) -> (i32, i32) {
+    (left.max(0), top.max(buttons))
+}

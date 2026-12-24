@@ -110,19 +110,19 @@ unsafe fn check_repaint(hwnd: HWND, cutout: &Cutout, client: RECT, left: i32, he
         height: client.bottom as u32,
         pixels: vec![0xff40_8020; (client.right * client.bottom) as usize],
     };
-    // The same dark page must reclaim its tint after high contrast ends.
-    for dark in [true, false, true] {
-        if dark {
-            cutout.tint(hwnd, &frame, frame.width);
-        } else {
+    // Returning the caption colour to Windows must preserve the window theme.
+    for reset in [false, true, false] {
+        if reset {
             cutout.reset_tint(hwnd);
+        } else {
+            cutout.tint(hwnd, &frame, frame.width);
         }
-        until("the caption theme", || {
-            let mut shown = 0_i32;
-            let out = (&mut shown as *mut i32).cast();
-            let attr = DWMWA_USE_IMMERSIVE_DARK_MODE as u32;
-            DwmGetWindowAttribute(hwnd, attr, out, 4) < 0 || (shown != 0) == dark
-        });
+        let mut shown = 0_i32;
+        let out = (&mut shown as *mut i32).cast();
+        let attr = DWMWA_USE_IMMERSIVE_DARK_MODE as u32;
+        if DwmGetWindowAttribute(hwnd, attr, out, 4) >= 0 {
+            assert_ne!(shown, 0, "dark caption after reset={reset}");
+        }
     }
     let mut bitmap = Bitmap::try_from(frame).unwrap();
     bitmap.reserve_caption(cutout);
@@ -226,6 +226,7 @@ fn system_buttons_and_resize_edges_answer_as_they_did_before() {
                     let top = origin(hwnd);
                     assert!(top.y < before.y, "{what}");
                     let (width, height) = bar.inset();
+                    assert!(bar.set_margins(hwnd, (240, height + 12)));
                     let page = client(hwnd);
                     let left = page.right - width;
                     let reported = buttons.iter().map(|(r, _)| r.left - top.x).min();

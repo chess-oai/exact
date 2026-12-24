@@ -97,12 +97,13 @@ These are the system interface's own rules, from its guide to writing an app (`d
     then costs bounded work per visible row and the products fit.
   - For opaque fills with four equal corners under a rectangular clip, fit the radii once. Each row has equal insets on both sides. Write the intersection of that span and the visible rectangle. The filled pixels must match those selected by inversion, including a clipped or oversized corner.
   - A presenter can collect opaque fills with equal circular corners under rectangular clips. Keep the fitted radius, unclipped box and visible edges in paint order. Cap the list at 65,536 and the longest box edge at 16,384 pixels so doubled distances fit the shader's integer arithmetic. At the first unsupported draw or exceeded bound, replay the prefix into the frame and finish there in the same walk. Input and scroll records are collected on either path.
-  - Preserve coverage for borders and rules narrower than a layout point
+  - Preserve fractional thickness for borders and square-ended, unbordered
+    rules narrower than a layout point. Snap the ends like other box edges
     (`half_point_divider_and_border_have_the_same_coverage`).
     The presenter may supply the platform selection colour for the local palette
     even when the selected box has no background colour
     (`selection_uses_the_local_palette_with_or_without_a_background`).
-  - A picture clipped to its own circle blends the partially covered edge
+  - An unbordered picture clipped to its own circle blends partially covered edge
     pixels. Preserve the inherited crop and the opacity of interior pixels
     (`circular_picture_blends_the_rim_without_painting_outside_the_clip`).
   - A CPU presenter can select the dark values of authored colours and neutral
@@ -117,9 +118,10 @@ These are the system interface's own rules, from its guide to writing an app (`d
     dark Field and FieldText roles inside its local colour scheme.
     For a compositor backdrop, the presenter names a box in the current revision.
     Clear its visible pixels and those of any additional boxes the presenter
-    selects with `Native::is_backdrop`, in paint order. Its children
-    and later siblings blend over transparent black. Store premultiplied
-    channels and preserve coverage through focus inversion and scaling.
+    selects with `Native::is_backdrop`, in paint order. For a toolbar alone,
+    pass its node as `Surface.backdrop`. Children and later siblings blend
+    over transparent black. Store premultiplied channels and preserve
+    coverage through focus inversion and scaling.
     The ordinary display stays opaque. Compare a single walk against black
     and white grounds to within one level per channel, for both schemes
     (`seeded_backdrop_matches_two_opaque_mattes_for_text_and_translucent_layers`).

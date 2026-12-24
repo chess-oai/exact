@@ -24,9 +24,11 @@ The optional D3D11 and DirectComposition tally measures presentation. W1 still r
   A retained bitmap reserves their width against the live right edge.
   Extend the system backdrop behind the left panel and the toolbar together.
   Tint the caption only when the adjacent page pixel is opaque. A transparent
-  surface leaves the native caption clear. Restore the system colour in high
-  contrast. Check partial repaints and tint in `retained` and the
-  [system buttons](../host/windows/tests/titlebar.rs) at both DPI settings.
+  surface leaves the native caption clear. Restoring the system colour in
+  high contrast preserves the window theme. Check margins, partial repaints
+  and tint in `retained` and the [window test](../host/windows/tests/titlebar.rs).
+  Check the shared backdrop, local selection colours and embedded field
+  text in the [DirectWrite test](../host/windows/tests/labels.rs).
 - **Admission.** Derive capabilities from the selected links. Inspect the entire validated plan, including inactive routes, conditional bodies, application calls and the declared update envelope. Check at bake and again before creating a window or replacing a revision. Name the unsupported feature. Include the [shared repair advice](../engine/core-plan/src/admission_support.rs) for unsupported list layouts in a display plan. The loose-plan preview checks at load and has no update channel.
 - **Keyboard focus.** Use the [two Windows focus borders](https://learn.microsoft.com/en-us/windows/apps/develop/input/guidelines-for-visualfeedback)
   for authored faces on a DirectWrite display. Keep the inversion

@@ -8,6 +8,20 @@ use retained::{pitch, submit};
 use std::cell::Cell;
 
 #[test]
+fn only_rgb_captions_change_the_window_theme() {
+    assert_eq!(surface::dark(0x0020_8040), Some(1));
+    assert_eq!(surface::dark(0x00ff_ffff), Some(0));
+    assert_eq!(surface::dark(0xffff_fffe), None);
+    assert_eq!(surface::dark(0xffff_ffff), None);
+}
+
+#[test]
+fn the_backdrop_covers_both_margins_and_at_least_the_buttons() {
+    assert_eq!(surface::margins((240, 64), 32), (240, 64));
+    assert_eq!(surface::margins((-1, 16), 32), (0, 32));
+}
+
+#[test]
 fn caption_uses_the_live_right_edge_even_on_partial_repaints() {
     use surface::buttons;
     assert_eq!(buttons(800, 120, 0..800), 680..800);

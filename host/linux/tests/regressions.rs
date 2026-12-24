@@ -448,7 +448,10 @@ fn a_toolbar_and_panel_share_a_backdrop_only_when_enabled() {
     };
     let opaque = draw(None);
     let glass = draw(host.find("panel"));
+    let toolbar = draw(host.find("bar"));
     assert_eq!(opaque.pixel(8, 1), Some(0xff10_1820));
+    assert_eq!(toolbar.pixel(1, 8), Some(0xff10_1820));
+    assert_eq!(toolbar.pixel(8, 1), Some(0));
     assert_eq!(glass.pixel(1, 8), Some(0));
     assert_eq!(glass.pixel(8, 1), Some(0));
     assert_eq!(glass.pixel(4, 1), Some(0xff00_ff00));
