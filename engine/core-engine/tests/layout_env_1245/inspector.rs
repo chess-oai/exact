@@ -1002,12 +1002,14 @@ routes nav:
     detail "/detail"
 component App:
   state hidden = false
+  state resized = false
   action toggle:
     hidden = !hidden
+    resized = true
   view:
     main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%":
       for e in stack(nav) key=e.id:
-        column navigationKey=`${e.id}` navigationSplit=(hidden && e.name=="home" ? "collapsed" : "none") position="absolute" inset=0:
+        column navigationKey=`${e.id}` navigationSplit=(e.name!="home" ? "none" : hidden ? "collapsed" : resized ? "280" : "none") position="absolute" inset=0:
           if e.name=="detail":
             button "Sidebar" testId="toggle" press=toggle
           else:
@@ -1025,6 +1027,7 @@ component App:
         .find(|(e, _)| e.column == 1)
         .unwrap()
         .0;
+    assert_eq!(scene.item(detail.node).unwrap().node.width, 704.);
     for column in [0, 1] {
         assert_eq!(
             engine.post(exact_engine_api::Event::Press { node: button }),
@@ -1040,5 +1043,8 @@ component App:
             .0;
         assert_eq!((entry.node, entry.column), (detail.node, column));
         assert_eq!(node_id(&mut engine, "toggle"), button);
+        if column == 1 {
+            assert_eq!(scene.item(entry.node).unwrap().node.width, 744.);
+        }
     }
 }

@@ -668,25 +668,27 @@ pub(super) fn route_columns(
     }
     let expanded = &mut state.split_saved_styles.expanded;
     let specs = routes.splits();
-    if sites.collapsed.is_empty() {
+    let active = router.tabs.iter().find(|tab| tab.name == router.tab);
+    let widths: BTreeMap<_, _> = sites
+        .keyed
+        .iter()
+        .filter_map(|(slot, visit)| {
+            let width = *sites.widths.get(slot)?;
+            let entry = active?.stack.iter().find(|entry| entry.id == *visit)?;
+            Some((entry.name.as_str(), width))
+        })
+        .collect();
+    if widths.is_empty() {
         *expanded = None;
     } else {
-        // Only the selected stack can collapse a split in this outlet.
-        let mut names = alloc::collections::BTreeSet::new();
-        if let Some(tab) = router.tabs.iter().find(|t| t.name == router.tab) {
-            for &(slot, visit) in &sites.keyed {
-                if sites.collapsed.contains(&slot) {
-                    if let Some(v) = tab.stack.iter().find(|v| v.id == visit) {
-                        names.insert(v.name.as_str());
-                    }
-                }
+        let visible = || specs.iter().copied().filter_map(|spec| {
+            let name = routes.table.routes[spec.route].name.as_str();
+            match widths.get(name).copied() {
+                Some(0) => None,
+                Some(width) => Some(SplitSpec { width, ..spec }),
+                None => Some(spec),
             }
-        }
-        let visible = || {
-            specs.iter().copied().filter(|s| {
-                !names.contains(routes.table.routes[s.route].name.as_str())
-            })
-        };
+        });
         if !visible().eq(expanded.as_deref().unwrap_or(specs).iter().copied()) {
             *expanded = Some(visible().collect::<Vec<_>>().into());
         }

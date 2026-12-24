@@ -423,15 +423,16 @@ where
             Some(at) => Some(at.ms()),
             None => self.read_live_now(),
         };
-        let width_changed = ROUTES
+        let mut width_changed = ROUTES
             && (routing::width_class(next) != routing::width_class(self.window.viewport)
                 || routing::split_thresholds_crossed(&self.plan, self.window.viewport, next));
         // An inspector uses the column rectangle even within one width class.
         #[cfg(exact_host_appkit)]
-        let width_changed = width_changed
-            || (ROUTES
+        {
+            width_changed |= ROUTES
                 && next.width != self.window.viewport.width
-                && self.inspector_column().is_some());
+                && self.inspector_column().is_some();
+        }
         if let Some(session) = &mut self.session {
             #[cfg(not(exact_core_no_std))]
             if let Some(now) = live_now {
@@ -461,6 +462,9 @@ where
             }
             published = epoch != session.reader().epoch()
                 || (insets.is_some() && session.reads_safe_geometry());
+            // The pane can change its preferred width inside a single width class.
+            width_changed |=
+                ROUTES && self.view.entries.expanded.as_ref() != session.expanded_splits();
             if width_changed {
                 self.reproject(self.window.split_geometry_at(next));
             }
