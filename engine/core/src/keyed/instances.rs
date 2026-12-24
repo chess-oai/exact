@@ -44,6 +44,7 @@ fn local_slot<V>(locals: &Locals<V>, id: u32) -> Option<&Local<V>> {
         .map(|i| &*entries[i].1)
 }
 
+#[derive(Clone)]
 struct Frame<V> {
     region: Option<u32>,
     outer: Context<V>,
@@ -54,6 +55,8 @@ struct Frame<V> {
     /// Optional mounted `component_uses` id and captured value-prop arguments for framed
     /// component action/handler dispatch (`LLP 1243.002` D1/D2).
     component_use: Option<(u32, u32, Rc<[V]>)>,
+    /// Exclusive upper bound for captured properties in this frame and its callers.
+    prop_end: u64,
 }
 impl<V> Default for Frame<V> {
     fn default() -> Self {
@@ -65,6 +68,7 @@ impl<V> Default for Frame<V> {
             index: None,
             locals: None,
             component_use: None,
+            prop_end: 0,
         }
     }
 }
@@ -74,28 +78,23 @@ impl<V> Default for Context<V> {
     }
 }
 impl<V> Context<V> {
+    fn frames(&self) -> impl Iterator<Item = &Frame<V>> {
+        core::iter::successors(self.0.as_deref(), |f| f.outer.0.as_deref())
+    }
+
     /// Number of frames between this occurrence and the requested lexical owner.
     pub fn cut(&self, region: Option<u32>) -> Option<u16> {
-        let mut frame = self.0.as_deref();
-        let mut depth = 0u16;
-        while let Some(f) = frame {
-            if region.is_some() && region == f.region {
-                return Some(depth);
-            }
-            depth = depth.checked_add(1)?;
-            frame = f.outer.0.as_deref();
-        }
-        region.is_none().then_some(depth)
+        let depth = match region {
+            Some(id) => self.frames().position(|f| f.region == Some(id))?,
+            None => self.frames().count(),
+        };
+        depth.try_into().ok()
     }
     fn find_slot(&self, id: u32) -> Option<(&Rc<str>, &Local<V>)> {
-        let mut frame = self.0.as_deref();
-        while let Some(f) = frame {
-            if let Some(v) = local_slot(&f.locals, id) {
-                return Some((f.address.as_ref().expect("a frame with locals"), v));
-            }
-            frame = f.outer.0.as_deref();
-        }
-        None
+        self.frames().find_map(|f| {
+            let value = local_slot(&f.locals, id)?;
+            Some((f.address.as_ref().expect("a frame with locals"), value))
+        })
     }
     pub fn owner_slot(&self, id: u32) -> Option<(&str, Ref<'_, V>)> {
         self.find_slot(id)
@@ -132,11 +131,7 @@ impl<V> Context<V> {
         Ok(())
     }
     fn frame(&self, depth: u16) -> Option<&Frame<V>> {
-        let mut frame = self.0.as_deref()?;
-        for _ in 0..depth {
-            frame = frame.outer.0.as_deref()?;
-        }
-        Some(frame)
+        self.frames().nth(usize::from(depth))
     }
     pub fn item(&self, depth: u16) -> Option<(&V, usize)> {
         let frame = self.frame(depth)?;
@@ -147,7 +142,7 @@ impl<V> Context<V> {
         frame.value.as_ref().filter(|_| frame.index.is_none())
     }
     fn component_frames(&self) -> impl Iterator<Item = (u32, u32, &[V], &Self)> {
-        core::iter::successors(self.0.as_deref(), |f| f.outer.0.as_deref()).filter_map(|f| {
+        self.frames().filter_map(|f| {
             let (id, start, args) = f.component_use.as_ref()?;
             Some((*id, *start, args.as_ref(), &f.outer))
         })
@@ -171,7 +166,7 @@ impl<V> Context<V> {
     /// Enclosing calls and branches from this occurrence out to the root.
     pub fn mount_sites(&self) -> impl Iterator<Item = (super::schedule::Site, usize)> + '_ {
         use super::schedule::Site;
-        core::iter::successors(self.0.as_deref(), |f| f.outer.0.as_deref()).filter_map(|f| {
+        self.frames().filter_map(|f| {
             if let Some((id, ..)) = f.component_use {
                 Some((Site::Use(id), 0))
             } else {
@@ -181,6 +176,9 @@ impl<V> Context<V> {
     }
     /// Look up the nearest captured value prop (LLP 1243.002 D2).
     pub fn component_prop(&self, derive: u32) -> Option<&V> {
+        if u64::from(derive) >= self.0.as_ref()?.prop_end {
+            return None;
+        }
         self.component_frames()
             .find_map(|(_, start, args, _)| args.get(derive.checked_sub(start)? as usize))
     }
@@ -328,7 +326,12 @@ impl<V: Clone> Instances<V> {
         }
     }
 
-    fn push_frame(&mut self, frame: Frame<V>) -> Context<V> {
+    fn push_frame(&mut self, mut frame: Frame<V>) -> Context<V> {
+        frame.prop_end = frame.outer.0.as_ref().map_or(0, |f| f.prop_end);
+        if let Some((_, start, args)) = &frame.component_use {
+            let end = u64::from(*start).saturating_add(args.len() as u64);
+            frame.prop_end = frame.prop_end.max(end);
+        }
         let key = frame.address.clone();
         let frame = Rc::new(frame);
         if let Some(key) = key {
@@ -411,13 +414,8 @@ impl<V: Clone> Instances<V> {
                 let init = || Ok::<_, ()>(BTreeMap::new());
                 let (_, locals) = self.locals(String::from(&**address), writes, init).ok()?;
                 Rc::new(Frame {
-                    region: frame.region,
-                    outer: frame.outer.clone(),
-                    address: frame.address.clone(),
-                    value: frame.value.clone(),
-                    index: frame.index,
                     locals,
-                    component_use: frame.component_use.clone(),
+                    ..(**frame).clone()
                 })
             } else {
                 frame.clone()
