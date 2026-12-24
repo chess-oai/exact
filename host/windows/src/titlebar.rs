@@ -104,10 +104,23 @@ impl Cutout {
         } else {
             DWMWA_COLOR_NONE
         };
+        self.set_color(hwnd, color);
+    }
+
+    /// Restore the system caption when the host selects high contrast.
+    ///
+    /// # Safety
+    /// Pass the window that owns this cutout.
+    pub unsafe fn reset_tint(&self, hwnd: HWND) {
+        self.set_color(hwnd, DWMWA_COLOR_DEFAULT);
+    }
+
+    unsafe fn set_color(&self, hwnd: HWND, color: u32) {
         if self.0.color.swap(color, Ordering::Relaxed) == color {
             return;
         }
-        if alpha == 255 {
+        if color != DWMWA_COLOR_NONE {
+            let [r, g, b, _] = color.to_le_bytes();
             let light = 5 * u32::from(g) + 2 * u32::from(r) + u32::from(b) > 8 * 128;
             let dark = u32::from(!light);
             DwmSetWindowAttribute(
