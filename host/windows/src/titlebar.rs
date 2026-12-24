@@ -1,4 +1,6 @@
 //! Opt-in caption for a Win32 window presenting CPU frames (LLP 1197 D1).
+mod surface;
+
 use std::{
     cell::Cell,
     mem::size_of,
@@ -73,12 +75,12 @@ impl Cutout {
         } else {
             clip.right
         };
-        let left = (right - reserved).max(0);
-        if clip.right <= left {
+        let span = surface::buttons(right, reserved, clip.left..clip.right);
+        if span.is_empty() {
             return;
         }
-        PatBlt(dc, left, 0, clip.right - left, height, BLACKNESS);
-        ExcludeClipRect(dc, left, 0, clip.right, height);
+        PatBlt(dc, span.start, 0, span.end - span.start, height, BLACKNESS);
+        ExcludeClipRect(dc, span.start, 0, span.end, height);
     }
 
     /// Continue the page's colour behind the system buttons. Before Windows 11 a window can
@@ -91,19 +93,9 @@ impl Cutout {
         if height == 0 {
             return;
         }
-        let beside = width.saturating_sub(reserved as u32 + 1);
-        let x = u64::from(beside) * u64::from(frame.width) / u64::from(width.max(1));
-        let Some(page) = frame.pixel(x as i32, 0) else {
-            return;
-        };
         // Windows fills the entire caption, including any transparent panel.
         // Let the system backdrop show through and keep the host's theme.
-        let [alpha, r, g, b] = page.to_be_bytes();
-        let color = if alpha == 255 {
-            u32::from_le_bytes([r, g, b, 0])
-        } else {
-            DWMWA_COLOR_NONE
-        };
+        let color = surface::tint(frame, width, reserved as u32).unwrap_or(DWMWA_COLOR_NONE);
         self.set_color(hwnd, color);
     }
 
@@ -382,7 +374,11 @@ unsafe extern "system" fn message(
         WM_SIZE if bar.resizing.get() => {}
         WM_EXITSIZEMOVE => {
             bar.resizing.set(false);
+            let old = bar.inset();
             bar.measure(hwnd);
+            if bar.inset() != old {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
         }
         WM_SIZE
         | WM_SHOWWINDOW

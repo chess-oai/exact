@@ -10,7 +10,7 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::*,
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         UI::{Controls::STATE_SYSTEM_INVISIBLE, HiDpi::*, WindowsAndMessaging::*},
     },
 };

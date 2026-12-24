@@ -1,9 +1,36 @@
 //! Failure boundaries for the optional Win32 tally presenter (LLP 1197 D4).
 #[path = "../src/win32/retained.rs"]
 mod retained;
+#[path = "../src/titlebar/surface.rs"]
+mod surface;
 use exact_windows::{Animation, Sources};
 use retained::{pitch, submit};
 use std::cell::Cell;
+
+#[test]
+fn caption_uses_the_live_right_edge_even_on_partial_repaints() {
+    use surface::buttons;
+    assert_eq!(buttons(800, 120, 0..800), 680..800);
+    assert_eq!(buttons(880, 120, 0..800), 760..800);
+    assert!(buttons(880, 120, 0..700).is_empty());
+    assert_eq!(buttons(880, 120, 820..850), 820..850);
+    assert_eq!(buttons(90, 120, 0..90), 0..90);
+}
+
+#[test]
+fn only_an_opaque_page_beside_the_buttons_tints_the_caption() {
+    let mut frame = display::Frame {
+        width: 4,
+        height: 1,
+        pixels: vec![0xff00_0000, 0, 0xff12_3456, 0x8030_2010],
+    };
+    assert_eq!(surface::tint(&frame, 8, 2), Some(0x0056_3412));
+    assert_eq!(surface::tint(&frame, 8, 4), None);
+    assert_eq!(surface::tint(&frame, 8, 1), None);
+    assert_eq!(surface::tint(&frame, 2, 2), None);
+    frame.pixels = vec![0xff40_8020];
+    assert_eq!(surface::tint(&frame, 8, 2), Some(0x0020_8040));
+}
 
 #[test]
 fn seeded_invalid_surface_cannot_reach_an_upload() {

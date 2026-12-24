@@ -32,7 +32,7 @@
 
 The Flipper One is a Linux computer with a 256 by 144 pixel greyscale panel, a D-pad, a Back key and five soft keys, and no pointer. Its system interface hosts each app as an ordinary Wayland client on an output of the app's own, reads the app's frames from that output and sends the app its keys as a keyboard's.
 
-This document adds a Linux host, first for that panel. One session's scene is painted by the CPU into a frame of whole pixels, shown on a Wayland surface or kept as a frame with no display. The painter is small because a small display asks little: no antialiasing, one bitmap font, no input method.
+One session's scene is painted by the CPU into a frame of whole pixels, shown on a Wayland surface or kept as a frame with no display. The panel uses one bitmap font and needs no input method.
 
 The host takes what any Linux display gives: a keyboard to type on (D10), a keypad (D4), a pointer and a finger (D11), and a display denser than one pixel to a pixel (D12). These are the same for a panel, a kiosk and a window, so one host holds them. What one device's system gives its apps beyond the display (which key code is which key of its keypad, an on-screen keyboard, the background) the app gives the host, so the host names no device. The Flipper One's is in its first app (D7, D8).
 
@@ -84,8 +84,8 @@ These are the system interface's own rules, from its guide to writing an app (`d
   - Borrow the children when their paint ranks are nondecreasing. A missing rank is zero. On an inversion, sort a copy stably so ties keep source order. Check the fill sequence with and without an inversion.
   - Text below the clip needs no line breaking. Wrapped text can overflow the box above the clip. Each extra line consumes at least one byte. Skip wrapping when even one line per byte plus the first line, at the scaled cell height, cannot reach the clip. Stop breaking words and paragraphs once the next line starts at or below the clip’s bottom edge. Measurement still visits every line. If all 16 scaled columns of a glyph lie left of the clip, advance the pen without painting its dots. Stop looking up glyphs once the pen reaches the clip's right edge. Partially visible lines keep the same pixels as a full draw cropped to the clip.
   - For opaque text at scale one, a glyph cell that fits wholly inside a rectangular clip writes its ink bits directly. Compare the result with single-dot fills, including the fallback at clipped edges, rounded corners, and partial alpha.
-  - Each edge of a box is moved to the nearest pixel boundary, so boxes that share an edge in layout share it on the display. A pixel is in a shape when its centre is. Nothing is antialiased.
-    Round edges, corner radii and border widths to whole layout pixels,
+  - Move each box edge to the nearest pixel boundary so adjacent boxes share an edge on the display. Use pixel centres for coverage except at thin rules, thin borders and circular picture rims.
+    Round other edges, corner radii and border widths to whole layout pixels,
     with ties away from zero. Form each edge in layout precision before
     widening to add the signed half pixel. The next smaller value than
     half a pixel must still round to zero
@@ -97,8 +97,11 @@ These are the system interface's own rules, from its guide to writing an app (`d
     then costs bounded work per visible row and the products fit.
   - For opaque fills with four equal corners under a rectangular clip, fit the radii once. Each row has equal insets on both sides. Write the intersection of that span and the visible rectangle. The filled pixels must match those selected by inversion, including a clipped or oversized corner.
   - A presenter can collect opaque fills with equal circular corners under rectangular clips. Keep the fitted radius, unclipped box and visible edges in paint order. Cap the list at 65,536 and the longest box edge at 16,384 pixels so doubled distances fit the shader's integer arithmetic. At the first unsupported draw or exceeded bound, replay the prefix into the frame and finish there in the same walk. Input and scroll records are collected on either path.
-  - Preserve coverage for borders and rules narrower than a layout point.
-    The presenter may supply the platform selection color for the active palette.
+  - Preserve coverage for borders and rules narrower than a layout point
+    (`half_point_divider_and_border_have_the_same_coverage`).
+    The presenter may supply the platform selection colour for the local palette
+    even when the selected box has no background colour
+    (`selection_uses_the_local_palette_with_or_without_a_background`).
   - A picture clipped to its own circle blends the partially covered edge
     pixels. Preserve the inherited crop and the opacity of interior pixels
     (`circular_picture_blends_the_rim_without_painting_outside_the_clip`).

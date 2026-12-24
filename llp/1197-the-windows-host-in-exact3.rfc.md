@@ -23,7 +23,9 @@ The optional D3D11 and DirectComposition tally measures presentation. W1 still r
 - **Shared caption.** The window reports the system buttons in client pixels.
   A retained bitmap reserves their width against the live right edge.
   Extend the system backdrop behind the left panel and the toolbar together.
-  A transparent surface leaves the native caption clear. Check the
+  Tint the caption only when the adjacent page pixel is opaque. A transparent
+  surface leaves the native caption clear. Restore the system colour in high
+  contrast. Check partial repaints and tint in `retained` and the
   [system buttons](../host/windows/tests/titlebar.rs) at both DPI settings.
 - **Admission.** Derive capabilities from the selected links. Inspect the entire validated plan, including inactive routes, conditional bodies, application calls and the declared update envelope. Check at bake and again before creating a window or replacing a revision. Name the unsupported feature. Include the [shared repair advice](../engine/core-plan/src/admission_support.rs) for unsupported list layouts in a display plan. The loose-plan preview checks at load and has no update channel.
 - **Keyboard focus.** Use the [two Windows focus borders](https://learn.microsoft.com/en-us/windows/apps/develop/input/guidelines-for-visualfeedback)

@@ -664,16 +664,15 @@ fn node<'scene, const HARDWARE: bool>(
                 || meta.is_some_and(|m| m.has_gesture || m.height_owner)));
     // The corners of the node's own shape, and its padding edge if it has a border.
     let (mut radii, mut widths) = (SQUARE, [0; 4]);
-    if let Some(p) = fill.filter(|_| !moving && !navigation.transparent(id)) {
-        let mut paint = palette.resolve(snapshot, id, *p);
+    let selection = meta
+        .filter(|m| m.background_material.as_deref() == Some("selection"))
+        .and_then(|_| native.selection_fill(palette.dark));
+    if !moving && (fill.is_some() || selection.is_some()) && !navigation.transparent(id) {
+        let mut paint = fill
+            .map(|p| palette.resolve(snapshot, id, *p))
+            .unwrap_or_default();
         radii = corners(&paint);
-        let selection = || {
-            let material = meta?.background_material.as_deref()?;
-            (material == "selection")
-                .then(|| native.selection_fill(palette.dark))
-                .flatten()
-        };
-        if let Some(background) = change.background.or_else(selection) {
+        if let Some(background) = change.background.or(selection) {
             paint.background_light = background;
         }
         widths = boxed::<HARDWARE>(
