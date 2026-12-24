@@ -167,13 +167,14 @@ fn seeded_measured_seek_retires_when_the_reader_moves() {
         Value::Option(None),
         Value::Number(0.),
     ];
+    host.move_axis(feed, 0, 12., 20.);
     host.command("scrollIntoView", &args);
     host.apply_aims();
-    assert_eq!(host.offset(feed), 680.);
+    assert_eq!(host.offsets(feed), [12., 680.]);
     assert_eq!(host.aimed.len(), 1);
     host.user_scroll(feed, 120., 680.);
     host.settle().unwrap();
     host.frame().unwrap();
-    assert_eq!(host.offset(feed), 120.);
+    assert_eq!(host.offsets(feed), [12., 120.]);
     assert!(host.aimed.is_empty());
 }
