@@ -7,7 +7,7 @@ pub(super) struct Entries {
     pub expanded: Option<alloc::rc::Rc<[exact_route::SplitSpec]>>,
     #[cfg(all(exact_native, exact_host_appkit))]
     pub history: Option<Box<crate::input::wheel::History>>,
-    inspector: Option<Inspector>,
+    inspector: Option<Box<Inspector>>,
     undimmed: Vec<(u64, exact_core::SlotId)>,
     #[cfg(exact_host_appkit)]
     inspector_column: Option<exact_route::ColumnRect>,
@@ -36,7 +36,7 @@ impl Entries {
         }
     }
 
-    fn attach(&mut self, inspector: Inspector) {
+    fn attach(&mut self, inspector: Box<Inspector>) {
         // The first three partitions belong to the route's split columns.
         let row = &mut self.rows.get_mut(&inspector.visit).unwrap().0;
         row.column = 3;
@@ -460,7 +460,7 @@ where
                     next.interaction(visit, slot, true);
                 }
             }
-            if let Some(held) = entries.inspector {
+            if let Some(held) = entries.inspector.take() {
                 let pair = session
                     .route()
                     .and_then(|(routes, value)| routes.router(value))
@@ -575,7 +575,8 @@ where
                 self.view.status.changed(true);
             }
         }
-        let (Some(held), Some(session)) = (self.view.entries.inspector, &self.session) else {
+        let (Some(held), Some(session)) = (self.view.entries.inspector.as_deref(), &self.session)
+        else {
             return;
         };
         if session.reader().get(held.slot).is_none() {
@@ -665,12 +666,12 @@ where
             slot,
         };
         let entries = &mut self.view.entries;
-        let was_attached = entries.inspector == Some(report);
+        let was_attached = entries.inspector.as_deref() == Some(&report);
         if attached == was_attached {
             return Verdict::Idle;
         }
         if attached {
-            entries.attach(report);
+            entries.attach(Box::new(report));
         } else {
             entries.detach(visit);
         }
@@ -680,7 +681,7 @@ where
     }
 
     fn live_inspector(&self) -> Option<Inspector> {
-        let held = self.view.entries.inspector?;
+        let held = *self.view.entries.inspector.as_deref()?;
         self.session.as_ref()?.reader().get(held.slot)?;
         Some(held)
     }

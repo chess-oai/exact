@@ -462,9 +462,7 @@ where
             }
             published = epoch != session.reader().epoch()
                 || (insets.is_some() && session.reads_safe_geometry());
-            // The pane can change its preferred width inside a single width class.
-            width_changed |=
-                ROUTES && self.view.entries.expanded.as_ref() != session.expanded_splits();
+            width_changed = width_changed || self.panes_changed();
             if width_changed {
                 self.reproject(self.window.split_geometry_at(next));
             }
@@ -613,7 +611,7 @@ where
         let next_split_geom =
             routing::viewport_geometry_from_fold(next, &core_env.fold, sample_in.preferences);
         let prev_split_geom = self.window.split_geometry();
-        let split_changed = ROUTES
+        let mut split_changed = ROUTES
             && (next_split_geom != prev_split_geom
                 || routing::width_class(next) != routing::width_class(self.window.viewport)
                 || routing::split_thresholds_crossed(&self.plan, self.window.viewport, next));
@@ -681,6 +679,7 @@ where
                 || ((core_env.safe_area != prev_env.safe_area
                     || core_env.regions != prev_env.regions)
                     && session.reads_safe_geometry());
+            split_changed = split_changed || self.panes_changed();
             if split_changed {
                 self.reproject(next_split_geom);
             }

@@ -870,7 +870,11 @@ impl crate::Turn<'_> {
             };
             text.with_str(|s| match s {
                 "collapsed" => Some(0),
-                _ => s.parse::<u32>().ok().filter(|&w| w > 0),
+                _ => s
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|w| w.is_finite() && *w > 0.)
+                    .map(|w| ((w + 0.5) as u32).max(1)),
             })
         };
         let mut outlets = BTreeSet::<SlotId>::new();

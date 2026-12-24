@@ -997,19 +997,23 @@ component App:
 fn hiding_a_declared_column_keeps_the_detail_and_its_visit() {
     let plan = compile(
         r#"
+type Viewport = { width: number, height: number }
 routes nav:
   home "/" split width=320 minWidth=600:
     detail "/detail"
 component App:
+  resource viewport = exactViewport() as shape Viewport
   state hidden = false
   state resized = false
+  derive preferred = viewport.width < 1050 ? "280" : "288.5"
+  derive pane = hidden || viewport.height < 800 ? "collapsed" : resized && viewport.width < 1100 ? preferred : "none"
   action toggle:
     hidden = !hidden
     resized = true
   view:
     main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%":
       for e in stack(nav) key=e.id:
-        column navigationKey=`${e.id}` navigationSplit=(e.name!="home" ? "none" : hidden ? "collapsed" : resized ? "280" : "none") position="absolute" inset=0:
+        column navigationKey=`${e.id}` navigationSplit=(e.name=="home" ? pane : "none") position="absolute" inset=0:
           if e.name=="detail":
             button "Sidebar" testId="toggle" press=toggle
           else:
@@ -1027,14 +1031,8 @@ component App:
         .find(|(e, _)| e.column == 1)
         .unwrap()
         .0;
-    assert_eq!(scene.item(detail.node).unwrap().node.width, 704.);
-    for column in [0, 1] {
-        assert_eq!(
-            engine.post(exact_engine_api::Event::Press { node: button }),
-            Verdict::Queued
-        );
-        assert_eq!(engine.run(), Verdict::Accepted);
-        sync_snapshot(&mut engine, &mut scene);
+    let mut check = |engine: &mut CoreEngine, column, width| {
+        sync_snapshot(engine, &mut scene);
         let entry = scene
             .entries()
             .into_iter()
@@ -1042,9 +1040,38 @@ component App:
             .unwrap()
             .0;
         assert_eq!((entry.node, entry.column), (detail.node, column));
-        assert_eq!(node_id(&mut engine, "toggle"), button);
-        if column == 1 {
-            assert_eq!(scene.item(entry.node).unwrap().node.width, 744.);
-        }
+        assert_eq!(node_id(engine, "toggle"), button);
+        assert_eq!(scene.item(entry.node).unwrap().node.width, width);
+        assert_eq!(
+            engine.column_rects()[column as usize].width_px as f32,
+            width
+        );
+    };
+    check(&mut engine, 1, 704.);
+    for (column, width) in [(0, 1024.), (1, 744.)] {
+        assert_eq!(
+            engine.post(exact_engine_api::Event::Press { node: button }),
+            Verdict::Queued
+        );
+        assert_eq!(engine.run(), Verdict::Accepted);
+        check(&mut engine, column, width);
+    }
+    // Stay in the same width class through both viewport entry points.
+    assert_eq!(
+        engine.resize(sample_at(1024., 790.).viewport()),
+        Verdict::Accepted
+    );
+    check(&mut engine, 0, 1024.);
+    assert_eq!(
+        engine.resize_with_sample(sample_at(1024., 810.)),
+        Verdict::Accepted
+    );
+    check(&mut engine, 1, 744.);
+    for (viewport, width) in [(1080., 791.), (1120., 800.)] {
+        assert_eq!(
+            engine.resize(sample_at(viewport, 810.).viewport()),
+            Verdict::Accepted
+        );
+        check(&mut engine, 1, width);
     }
 }

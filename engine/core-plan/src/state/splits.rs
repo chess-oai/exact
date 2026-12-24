@@ -668,19 +668,19 @@ pub(super) fn route_columns(
     }
     let expanded = &mut state.split_saved_styles.expanded;
     let specs = routes.splits();
-    let active = router.tabs.iter().find(|tab| tab.name == router.tab);
-    let widths: BTreeMap<_, _> = sites
-        .keyed
-        .iter()
-        .filter_map(|(slot, visit)| {
-            let width = *sites.widths.get(slot)?;
-            let entry = active?.stack.iter().find(|entry| entry.id == *visit)?;
-            Some((entry.name.as_str(), width))
-        })
-        .collect();
-    if widths.is_empty() {
+    if sites.widths.is_empty() || specs.is_empty() {
         *expanded = None;
     } else {
+        let active = router.tabs.iter().find(|tab| tab.name == router.tab);
+        let widths: BTreeMap<_, _> = sites
+            .keyed
+            .iter()
+            .filter_map(|(slot, visit)| {
+                let width = *sites.widths.get(slot)?;
+                let entry = active?.stack.iter().find(|entry| entry.id == *visit)?;
+                Some((entry.name.as_str(), width))
+            })
+            .collect();
         let visible = || specs.iter().copied().filter_map(|spec| {
             let name = routes.table.routes[spec.route].name.as_str();
             match widths.get(name).copied() {
@@ -689,7 +689,9 @@ pub(super) fn route_columns(
                 None => Some(spec),
             }
         });
-        if !visible().eq(expanded.as_deref().unwrap_or(specs).iter().copied()) {
+        if widths.is_empty() || visible().eq(specs.iter().copied()) {
+            *expanded = None;
+        } else if !expanded.as_ref().is_some_and(|old| visible().eq(old.iter().copied())) {
             *expanded = Some(visible().collect::<Vec<_>>().into());
         }
     }

@@ -1151,10 +1151,15 @@ where
         ROUTES && self.plan.router.is_some_and(|id| slots.contains(&id))
     }
 
-    pub(super) fn project_window(&mut self, routed: bool, offset_only: bool) -> WindowCommit {
-        let reflow = ROUTES
+    // A keyed pane can change its width or collapse without changing the URL.
+    pub(super) fn panes_changed(&self) -> bool {
+        ROUTES
             && self.session.as_ref().and_then(|s| s.expanded_splits())
-                != self.view.entries.expanded.as_ref();
+                != self.view.entries.expanded.as_ref()
+    }
+
+    pub(super) fn project_window(&mut self, routed: bool, offset_only: bool) -> WindowCommit {
+        let reflow = self.panes_changed();
         if routed || reflow {
             self.reproject(self.window.split_geometry());
         }
