@@ -189,6 +189,28 @@ fn nested_scroller_reveal_subtracts_inner_scroll_offset_and_prunes_unmounted_fie
 }
 
 #[test]
+fn circular_picture_blends_the_rim_without_painting_outside_the_clip() {
+    let mut frame = Frame::new(8, 8, 0x0000_00ff);
+    let bounds = frame.bounds();
+    let clip = Clip {
+        rect: Rect { h: 7, ..bounds },
+        round: Some((bounds, [(4, 4); 4])),
+    };
+    let white = Picture {
+        width: 1,
+        height: 1,
+        pixels: vec![0xffff_ffff],
+    };
+    frame.picture(&white, bounds, clip);
+    let level = |x, y| frame.pixel(x, y).unwrap() as u8;
+    assert_eq!(level(0, 0), 0);
+    assert!((1..255).contains(&level(1, 0)));
+    assert_eq!(level(1, 0), level(6, 0));
+    assert_eq!(level(4, 4), 255);
+    assert_eq!(level(4, 7), 0);
+}
+
+#[test]
 fn frame_pill_radius_vertical_divider_and_picture_bounds() {
     // 1. Pill border-radius on a wide box must not overflow i32 in `fitted`.
     let mut wide = Frame::new(2600, 40, 0xffff_ffff);
