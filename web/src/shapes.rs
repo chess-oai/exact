@@ -185,13 +185,11 @@ pub(crate) fn inputs(plan: &Plan, scope: &crate::expr::Scope, mut deps: Vec<Stri
     // position and still visit the current resources and lexical row each turn.
     if let Some(readers) = plan.facts.input_readers.borrow_mut().as_mut() {
         let kind = |s: &String| {
-            // Root derives, session slots and owner version counters all read
-            // live session state. A derive with a key or frame stays at its site.
+            // A bare slot name can be local to a visit. Keep it at the call site.
             let numbered = |name: &str| name.parse::<u32>().is_ok();
             if s.starts_with("resources[")
                 || s.starts_with("mutations[")
                 || s.starts_with("bindingVersions[")
-                || s.strip_prefix('s').is_some_and(numbered)
                 || s.strip_prefix('d')
                     .and_then(|d| d.strip_suffix("('')"))
                     .is_some_and(numbered)

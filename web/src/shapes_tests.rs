@@ -360,15 +360,15 @@ fn release_readers_share_live_dependencies_but_leave_visit_keys_local() {
     let plan = Plan::new(&compiled);
     let scope = crate::expr::Scope::default();
     let root =
-        "bindingVersions[4],d11(''),d220(''),resources[2].value,mutations[7].pending,s102,s203";
-    let deps = format!("{root},d11(k),{root}");
+        "bindingVersions[4],d11(''),resources[2].value,resources[3].value,mutations[7].pending";
+    let deps = format!("{root},s3,d11(k),{root}");
     let read = || inputs(&plan, &scope, deps.split(',').map(str::to_owned).collect());
     assert_eq!(read(), format!("[{deps}]"));
     plan.facts
         .input_readers
         .borrow_mut()
         .get_or_insert_default();
-    assert_eq!(read(), "[...$inputs0(),d11(k),...$inputs0()]");
+    assert_eq!(read(), "[...$inputs0(),s3,d11(k),...$inputs0()]");
     assert_eq!(
         plan.facts.input_readers.take().unwrap(),
         BTreeMap::from([(root.to_owned(), 0)])

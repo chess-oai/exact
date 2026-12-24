@@ -343,6 +343,7 @@ component NotFound
     assert!(!out.contains("routeSplitSyncRail"));
     assert!(!out.contains("data-route-split-rail"));
     assert!(!out.contains("routeSplitKeyPrefix"));
+    assert!(!out.contains("routeSplitRestore"));
 
     // Opt-in resizable split (`minPane=`/`maxPane=`) emits accessible patch()-safe splitter.
     let resizable_app = split_app.replace(
@@ -351,6 +352,7 @@ component NotFound
     );
     let (_d_res, out_res) = build_site("resizable-split", &resizable_app);
     assert!(out_res.contains("routeSplitSyncRail"));
+    assert!(out_res.contains("routeSplitRestore(node);if(row.text"));
     assert!(out_res.contains("routeSplitKeyPrefix='exact:pane:"));
     assert!(out_res.contains("role','separator'"));
     assert!(out_res.contains("setPointerCapture"));

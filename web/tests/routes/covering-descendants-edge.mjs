@@ -102,9 +102,10 @@ component Home
 component Detail
   inject
     detailHits: number
+    homeHits: number
     bumpDetail: action
   view
-    column
+    column inert=(detailHits == 3 && homeHits != 1) opacity=(homeHits == 2 ? 0.5 : 1)
       button press=bumpDetail width=220 height=72 testId="detail-btn"
         text \`\${detailHits}\` testId="detail-hits"
       input blur=bumpDetail aria-label="Name" testId="field"
@@ -128,6 +129,14 @@ component NotFound
 export const coveringDescendantEdgeFixtures = [
   { id: 'fixed-split-discrete', entries: ['/'], source: fixedSplitDiscreteSource },
   { id: 'decl-split-discrete', entries: ['/'], source: declarativeSplitDiscreteSource },
+  { id: 'decl-split-tabs', entries: ['/'], source: declarativeSplitDiscreteSource
+    .replace('  home "/"', '  tab home "/"').replace('  notfound', '  tab other "/other" More\n  notfound')
+    .replace('      outlet', `      row role="tablist"
+        button role="tab" aria-controls="panel-home" press=goBack
+          text "Home"
+        button role="tab" aria-controls="panel-other" press=goBack
+          text "Other"
+      outlet`) },
 ];
 
 export function coveringDescendantEdgeTests({
@@ -173,11 +182,35 @@ export function coveringDescendantEdgeTests({
     await page.evaluate(settle);
   }
 
-  async function checkBack(page, pane) {
+  async function checkBack(page, pane, hits = '1') {
     const { inter, vis, inside } = await clickCenter(page, node(pane + '-btn'));
     assert.deepEqual({ inter, vis, inside }, { inter: 'auto', vis: 'visible', inside: true },
       `${pane} cancels interactivity on Back`);
-    await fixtureReady(page, pane + ' click', `${node(pane + '-hits')}.textContent==='1'`);
+    await fixtureReady(page, pane + ' click', `${node(pane + '-hits')}.textContent==='${hits}'`);
+  }
+
+  // The pane's authored `inert` turns on with the same style, turns off, then
+  // turns on again with a new style.
+  async function checkResized(page, label) {
+    const strip = node('strip');
+    const state = () => page.evaluate(`(() => {
+      const strip = ${strip};
+      const pane = strip.closest('[data-route-top=true]:not([role=tabpanel])');
+      return { left: strip.scrollLeft, opacity: getComputedStyle(pane).opacity };
+    })()`);
+    await page.evaluate(`document.querySelector('[role=separator]').dispatchEvent(new KeyboardEvent('keydown', {key:'End'}))`);
+    await page.evaluate(`${node('field')}.focus()`);
+    await page.evaluate(`${strip}.scrollLeft = ${strip}.scrollWidth`);
+    const { left } = await state();
+    assert.ok(left > 0, `${label} resizing leaves the last button offscreen until scrolled`);
+    assert.ok((await clickCenter(page, node('last'))).inside);
+    assert.deepEqual(await state(), { left, opacity: '1' },
+      `${label} blur and disabling the pane keep the strip in place`);
+    assert.equal(await page.evaluate(`${node('detail-hits')}.textContent`), '3', `${label} both blur and click ran`);
+    for (const [opacity, change] of [['1', 'releasing the pane'], ['0.5', 'disabling it again with a new style']]) {
+      assert.ok((await clickCenter(page, node('home-btn'))).inside);
+      assert.deepEqual(await state(), { left, opacity }, `${label} ${change} keeps the strip in place`);
+    }
   }
 
   for (const mode of modes) {
@@ -244,19 +277,21 @@ export function coveringDescendantEdgeTests({
             { clip: 'inset(1px)', vis: 'visible' },
             `${mode} wide decl split preserves author clip-path and visibility on shown list pane`,
           );
-          await page.evaluate(`document.querySelector('[role=separator]').dispatchEvent(new KeyboardEvent('keydown', {key:'End'}))`);
-          await page.evaluate(`${node('field')}.focus()`);
-          const strip = node('strip');
-          await page.evaluate(`${strip}.scrollLeft = ${strip}.scrollWidth`);
-          const end = await page.evaluate(`${strip}.scrollLeft`);
-          assert.ok(end > 0, 'resizing leaves the last button offscreen until scrolled');
-          assert.ok((await clickCenter(page, node('last'))).inside);
-          assert.equal(await page.evaluate(`${strip}.scrollLeft`), end, 'blur keeps the strip in place');
-          assert.equal(await page.evaluate(`${node('detail-hits')}.textContent`), '3', 'both blur and click ran');
+          await checkResized(page, `${mode} decl split`);
 
           await size(page, 640);
           await visit(page, 'go-back', '/');
-          await checkBack(page, 'home');
+          await checkBack(page, 'home', '3');
+        },
+      });
+
+      await observe('decl-split-tabs', mode, '/', {
+        prepare: page => size(page, 1024),
+        check: async page => {
+          await page.evaluate(settle);
+          await visit(page, 'push-detail', '/detail');
+          await checkBack(page, 'detail');
+          await checkResized(page, `${mode} tabbed decl split`);
         },
       });
     }, 180_000);

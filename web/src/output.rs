@@ -1,4 +1,4 @@
-use crate::control_emission::pick;
+use crate::control_emission::{choose, pick};
 use crate::diagnostic::{invalid, refusal, IO};
 use crate::output_measure::{brotli_bytes, measure_brotli_parallel, Measure};
 use crate::plan::Plan;
@@ -38,21 +38,16 @@ for(const a of node.parentElement.getAnimations?.()||[])\
 if(a.transitionProperty==='pointer-events'||a.transitionProperty==='interactivity')a.cancel();";
 
 pub(crate) fn split_input_js(plan: &Plan) -> String {
-    let tab = plan_has_tabpanel(plan).then_some(PANEL_INPUT).unwrap_or("");
+    let tab = pick(plan_has_tabpanel(plan), PANEL_INPUT);
     format!("function routeSettleInput(node){{{tab}{PANE_INPUT}}}")
 }
 
 pub(crate) fn inert_patch(plan: &Plan, control_end: bool, split: bool) -> (&'static str, String) {
     let has_tabpanel = plan_has_tabpanel(plan);
     let has_inert = plan_has_inert(plan);
-    let (tab, snap) = if split {
-        ("", "routeSettleInput(node);")
-    } else {
-        (if has_tabpanel { PANEL_INPUT } else { "" }, PANE_INPUT)
-    };
-    let end = control_end
-        .then_some("if(node.inert)controlInside(node,controlEnd);")
-        .unwrap_or("");
+    let tab = pick(has_tabpanel && !split, PANEL_INPUT);
+    let snap = choose(split, "routeSettleInput(node);", PANE_INPUT);
+    let end = pick(control_end, "if(node.inert)controlInside(node,controlEnd);");
     if has_tabpanel && has_inert && !split {
         let guard = "if(name==='inert'&&row.inert!==undefined)continue;if(name==='data-route-pane'&&node._cov===undefined)node._cov=node.getAttribute(name)==='';";
         let patch = format!(
@@ -64,21 +59,18 @@ pub(crate) fn inert_patch(plan: &Plan, control_end: bool, split: bool) -> (&'sta
         );
         return (guard, patch);
     }
-    let (guard, expr) = if has_inert {
-        (
-            "if(name==='inert'&&row.inert!==undefined)continue;",
-            "!!row.inert||row.attrs.inert===''",
-        )
-    } else {
-        ("", "!!row.inert")
-    };
+    let guard = pick(
+        has_inert,
+        "if(name==='inert'&&row.inert!==undefined)continue;",
+    );
+    let authored = pick(has_inert, "||row.attrs.inert===''");
     // The split commit owns visible lists. Making one inert mid-patch can
     // flush layout before the detail regains its width and clamp its scroll.
     let outside_list = pick(
         split && !plan.route_splits.is_empty(),
         "&&!routeSplitPanes.includes(node)",
     );
-    let patch = format!("if(row.inert!==undefined{outside_list}){{const inert={expr};if(node.inert!==inert){{node.inert=inert;{tab}{snap}{end}}}}}");
+    let patch = format!("if(row.inert!==undefined{outside_list}){{const inert=!!row.inert{authored};if(node.inert!==inert){{node.inert=inert;{tab}{snap}{end}}}}}");
     (guard, patch)
 }
 
