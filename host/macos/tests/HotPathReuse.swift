@@ -52,8 +52,12 @@ private func checkLiveRecycleAndRetiredSubtreeLeaves() {
   box.setAccessibilityIdentifier("old-row")
   box.isDisabled = true
   box.listensHover = true
+  box.autoresizingMask = [.minXMargin]
   box.resetForRecycle(newId: 11)
   precondition(box.nodeId == 11 && !box.isDisabled && !box.listensHover && box.axIdentifier.isEmpty)
+  let row = box.frame
+  box.resize(withOldSuperviewSize: NSSize(width: 280, height: host.bounds.height))
+  precondition(box.frame == row, "recycled row followed its former pane's trailing edge")
   box.paint = rowPaint
   box.needsDisplay = true
   let afterSame = captureRGBA(box)
