@@ -14,6 +14,7 @@ use exact_scene::{flag, state, Authored, ClipRect, Font, Heading, Kind, Paint, P
 use exact_scene::{ScrollExtent, Snapshot, Text, TextColour, TextStyle};
 use std::collections::HashMap;
 
+mod hairline;
 mod offsets;
 pub use offsets::Effects;
 
@@ -333,6 +334,11 @@ impl Label<'_> {
 }
 
 pub trait Native {
+    /// System highlight for a selected item, if the platform supplies one.
+    fn selection_fill(&self, _dark: bool) -> Option<u32> {
+        None
+    }
+
     /// Additional visible boxes that expose the same system backdrop as the panel.
     fn is_backdrop(&self, _node: u32) -> bool {
         false
@@ -661,13 +667,19 @@ fn node<'scene, const HARDWARE: bool>(
     if let Some(p) = fill.filter(|_| !moving && !navigation.transparent(id)) {
         let mut paint = palette.resolve(snapshot, id, *p);
         radii = corners(&paint);
-        if let Some(background) = change.background {
+        let selection = || {
+            let material = meta?.background_material.as_deref()?;
+            (material == "selection")
+                .then(|| native.selection_fill(palette.dark))
+                .flatten()
+        };
+        if let Some(background) = change.background.or_else(selection) {
             paint.background_light = background;
         }
         widths = boxed::<HARDWARE>(
             &mut out.frame,
             &paint,
-            (rect, radii),
+            (rect, radii, [x, y, w, h]),
             from.clip,
             alpha,
             batch,
@@ -1102,7 +1114,7 @@ fn control_inset(quads: &mut Vec<Quad>, rect: Rect, radii: Radii, clip: Clip, rg
 fn boxed<const HARDWARE: bool>(
     frame: &mut Frame,
     paint: &Paint,
-    (rect, radii): (Rect, Radii),
+    (rect, radii, bounds): (Rect, Radii, [f32; 4]),
     clip: Clip,
     alpha: u32,
     batch: &mut Option<&mut Vec<Quad>>,
@@ -1113,9 +1125,18 @@ fn boxed<const HARDWARE: bool>(
     let corners = grid.radii(radii);
     let clip = grid.clip(clip);
     let rgba = faded(paint.background_light, alpha);
-    let widths = [paint.top, paint.right, paint.bottom, paint.left].map(pixel);
+    let points = [paint.top, paint.right, paint.bottom, paint.left];
+    let widths = points.map(pixel);
+    let plain = points == [0.; 4];
+    if plain && corners == SQUARE && rgba & 255 != 0 {
+        if let Some(strips) = hairline::rule(bounds, grid, area, clip) {
+            finish::<HARDWARE>(frame, batch, native);
+            hairline::fill(frame, strips, rgba, clip);
+            return widths;
+        }
+    }
     if let Some(quads) = batch {
-        let handled = if widths == [0; 4] {
+        let handled = if plain {
             rgba & 255 == 0 || solid(quads, area, corners, clip, rgba)
         } else {
             area.intersect(clip.rect).is_empty()
@@ -1126,7 +1147,7 @@ fn boxed<const HARDWARE: bool>(
         finish::<HARDWARE>(frame, batch, native);
     }
     frame.fill(area, corners, clip, rgba);
-    if widths != [0; 4] {
+    if !plain {
         let colours = [
             paint.top_light,
             paint.right_light,
@@ -1134,7 +1155,15 @@ fn boxed<const HARDWARE: bool>(
             paint.left_light,
         ]
         .map(|colour| faded(colour, alpha));
-        frame.border(area, corners, grid.widths(rect, widths), colours, clip);
+        hairline::border(
+            frame,
+            (area, corners),
+            clip,
+            grid.widths(rect, widths),
+            points,
+            colours,
+            grid.scale(),
+        );
     }
     widths
 }

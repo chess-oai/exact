@@ -97,6 +97,8 @@ These are the system interface's own rules, from its guide to writing an app (`d
     then costs bounded work per visible row and the products fit.
   - For opaque fills with four equal corners under a rectangular clip, fit the radii once. Each row has equal insets on both sides. Write the intersection of that span and the visible rectangle. The filled pixels must match those selected by inversion, including a clipped or oversized corner.
   - A presenter can collect opaque fills with equal circular corners under rectangular clips. Keep the fitted radius, unclipped box and visible edges in paint order. Cap the list at 65,536 and the longest box edge at 16,384 pixels so doubled distances fit the shader's integer arithmetic. At the first unsupported draw or exceeded bound, replay the prefix into the frame and finish there in the same walk. Input and scroll records are collected on either path.
+  - Preserve coverage for borders and rules narrower than a layout point.
+    The presenter may supply the platform selection color for the active palette.
   - A picture clipped to its own circle blends the partially covered edge
     pixels. Preserve the inherited crop and the opacity of interior pixels
     (`circular_picture_blends_the_rim_without_painting_outside_the_clip`).
