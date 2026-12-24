@@ -1,7 +1,11 @@
 //! Compare the extended title bar with what Windows reports for the same window before it.
 #![cfg(all(windows, feature = "titlebar"))]
 
-use exact_windows::titlebar::{Cutout, TitleBar};
+use exact_windows::{
+    paint_window,
+    titlebar::{Cutout, TitleBar},
+    Bitmap, Frame,
+};
 use std::{
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -98,11 +102,64 @@ unsafe fn check_cutout(cutout: &Cutout, client: RECT, (left, height): (i32, i32)
     DeleteDC(dc);
 }
 
+// Exercise the retained presenter with an update that ends inside the buttons.
+unsafe fn check_repaint(hwnd: HWND, cutout: &Cutout, client: RECT, left: i32, height: i32) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let frame = Frame {
+        width: client.right as u32,
+        height: client.bottom as u32,
+        pixels: vec![0xff40_8020; (client.right * client.bottom) as usize],
+    };
+    // The same dark page must reclaim its tint after high contrast ends.
+    for dark in [true, false, true] {
+        if dark {
+            cutout.tint(hwnd, &frame, frame.width);
+        } else {
+            cutout.reset_tint(hwnd);
+        }
+        until("the caption theme", || {
+            let mut shown = 0_i32;
+            let out = (&mut shown as *mut i32).cast();
+            let attr = DWMWA_USE_IMMERSIVE_DARK_MODE as u32;
+            DwmGetWindowAttribute(hwnd, attr, out, 4) < 0 || (shown != 0) == dark
+        });
+    }
+    let mut bitmap = Bitmap::try_from(frame).unwrap();
+    bitmap.reserve_caption(cutout);
+    let y = height - 1;
+    let dc = GetDC(hwnd);
+    PatBlt(dc, left - 1, y, 2, 1, WHITENESS);
+    let dirty = RECT {
+        left: left - 1,
+        top: y,
+        right: left + 1,
+        bottom: height,
+    };
+    ValidateRect(hwnd, null());
+    InvalidateRect(hwnd, &dirty, 0);
+    // UpdateWindow dispatches WM_PAINT synchronously on this thread.
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, &bitmap as *const Bitmap as isize);
+    UpdateWindow(hwnd);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    let pair = (GetPixel(dc, left - 1, y), GetPixel(dc, left, y));
+    ReleaseDC(hwnd, dc);
+    assert_eq!(pair, (0x0020_8040, 0));
+}
+
 #[test]
 #[ignore = "requires a signed-in Windows session"]
 fn system_buttons_and_resize_edges_answer_as_they_did_before() {
     extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        unsafe {
+            if msg == WM_PAINT {
+                let bitmap = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Bitmap;
+                if let Some(bitmap) = bitmap.as_ref() {
+                    paint_window(hwnd, Some(bitmap));
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
     }
     const ALL: u32 = WS_OVERLAPPEDWINDOW;
     unsafe {
@@ -186,6 +243,12 @@ fn system_buttons_and_resize_edges_answer_as_they_did_before() {
                     }
                     assert_eq!(at(100, height), HTCLIENT, "{what}");
                     check_cutout(&cutout, page, (left, height));
+                    if awareness == DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                        && style == ALL
+                        && !zoomed
+                    {
+                        check_repaint(hwnd, &cutout, page, left, height);
+                    }
                     // A repaint can arrive before the new frame or the next measurement.
                     let wider = RECT {
                         right: page.right + 80,
