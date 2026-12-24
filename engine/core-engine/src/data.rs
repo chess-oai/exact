@@ -347,7 +347,7 @@ where
                 .update_host_facts(next.clone())
                 .map_err(|_| "host facts refused; check the observing resources")?;
             if changed {
-                self.view.status.changed(false);
+                self.publish_layout(false);
             }
         }
         self.host.facts = Some(Box::new(next));
@@ -404,7 +404,7 @@ where
         let changed = if let Some(session) = self.session.as_mut() {
             let changed = session.set_window_page(page)?;
             if changed {
-                self.view.status.changed(false);
+                self.publish_layout(false);
             }
             changed
         } else {

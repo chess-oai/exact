@@ -1020,14 +1020,9 @@ where
     }
 
     pub(super) fn after_companion_event(&mut self, changed: &[exact_plan::SlotsId]) {
-        if self.session.is_none() {
-            return;
+        if self.session.is_some() {
+            self.publish_layout(self.router_changed(changed));
         }
-        let routed = self.router_changed(changed);
-        if routed {
-            self.reproject(self.window.split_geometry());
-        }
-        self.view.status.changed(routed);
     }
 
     /// Drain only editor requests. Dialog effects still belong to the modal presenter.

@@ -1077,6 +1077,57 @@ component App:
 }
 
 #[test]
+fn split_width_follows_shortcuts_locale_and_focus_without_navigation() {
+    let plan = compile(
+        r#"
+type Clock = { locale: string }
+type Page = { hasFocus: bool }
+routes nav:
+  home "/" split width=320 minWidth=600:
+    detail "/detail"
+component App:
+  resource clock = exactTime() as shape Clock
+  resource page = exactPage() as shape Page
+  state compact = false
+  action shortcut(key: string):
+    compact = key=="c"
+  derive pane = compact || clock.locale=="fr" || !page.hasFocus ? "collapsed" : "280"
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" keydown=shortcut width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationSplit=(e.name=="home" ? pane : "none") testId=e.name position="absolute" inset=0:
+          text e.name
+"#,
+    );
+    let collapse = |change: fn(&mut CoreEngine)| {
+        let mut engine =
+            CoreEngine::new(&plan, 1, host(sample_at(1024., 810.).viewport())).unwrap();
+        engine.open("/detail").unwrap();
+        let mut scene = Snapshot::default();
+        sync_snapshot(&mut engine, &mut scene);
+        let detail = node_id(&mut engine, "detail");
+        let column = |scene: &Snapshot| {
+            scene
+                .entries()
+                .into_iter()
+                .find(|(e, _)| e.node == detail)
+                .unwrap()
+                .0
+                .column
+        };
+        assert_eq!(column(&scene), 1);
+        change(&mut engine);
+        sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(scene.item(detail).unwrap().node.width, 1024.);
+        column(&scene)
+    };
+    let key = collapse(|e| assert!(e.dispatch_terminal_key(None, None, "c").unwrap()));
+    let locale = collapse(|e| assert_eq!(e.set_place("fr", "fr", "UTC", 0.), Verdict::Accepted));
+    let focus = collapse(|e| assert_eq!(e.set_window_focus(false), Verdict::Accepted));
+    assert_eq!([key, locale, focus], [0, 0, 0]);
+}
+
+#[test]
 fn each_visit_of_a_split_keeps_its_own_width() {
     let plan = compile(
         r#"
