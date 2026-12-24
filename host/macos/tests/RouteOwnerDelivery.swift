@@ -75,7 +75,19 @@ func exact_session_update_owner(
   let pane = AppRoutePane(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
   sheet.contentView = pane
   var owner = snapshot.node(7)!
+  let before = host.routeOwners
   host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: pane)
+  let page = NSView(frame: pane.bounds)
+  pane.addSubview(page)
+  let views = [owner.node: page]
+  pane.splitOwner = owner
+  precondition(!host.routeOwners.needsFirstFit(since: before, views: views))
+  page.frame.size.width -= 40
+  precondition(host.routeOwners.needsFirstFit(since: before, views: views))
+  precondition(!host.routeOwners.needsFirstFit(since: host.routeOwners, views: views))
+  pane.splitOwner = nil
+  precondition(!host.routeOwners.needsFirstFit(since: before, views: views))
+  page.removeFromSuperview()
   func update(_ width: CGFloat?) -> Int32? {
     if let width { sheet.setContentSize(CGSize(width: width, height: 300)) }
     return host.routeOwners.update(host, owner, content: width == nil ? nil : pane)

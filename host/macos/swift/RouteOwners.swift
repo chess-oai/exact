@@ -23,11 +23,6 @@ struct AppRouteOwners {
     }
   }
 
-  private struct Report {
-    let id: ExactContentOwnerId
-    let allocation: Allocation
-  }
-
   struct Mount {
     let generation: UInt32
     weak var pane: AppRoutePane?
@@ -39,6 +34,17 @@ struct AppRouteOwners {
   func pane(_ id: UInt32, _ generation: UInt32) -> NSView? {
     guard let mount = mounts[id], mount.generation == generation else { return nil }
     return mount.pane
+  }
+
+  // A new split can already have a scene waiting at the measured width.
+  func needsFirstFit(since previous: Self, views: [UInt32: NSView]) -> Bool {
+    mounts.contains { node, mount in
+      guard let pane = mount.pane, pane.splitOwner != nil,
+        previous.pane(node, mount.generation) !== pane,
+        let page = views[node], page.superview === pane
+      else { return false }
+      return abs(page.frame.width - pane.bounds.width) > 0.5
+    }
   }
 
   // A document change can leave every sheet's own bounds and insets unchanged.
@@ -56,13 +62,8 @@ struct AppRouteOwners {
     admitted[id]?.id.generation == generation ? origin : .zero
   }
 
-  private struct Retry {
-    let id: ExactContentOwnerId
-    let source: Mount?
-  }
-
-  private var admitted: [UInt32: Report] = [:]
-  private var pending: [UInt32: Retry] = [:]
+  private var admitted: [UInt32: (id: ExactContentOwnerId, allocation: Allocation)] = [:]
+  private var pending: [UInt32: (id: ExactContentOwnerId, source: Mount?)] = [:]
   var clearing: Bool { pending.values.contains { $0.source == nil } }
 
   mutating func retainMounted(_ snapshot: Snapshot) {
@@ -90,12 +91,11 @@ struct AppRouteOwners {
       guard let window = host.window, content.belongs(to: window, owner: id) else { return nil }
       let size = content.bounds.size
       let safe = content.safeAreaInsets
-      guard size.width > safe.left + safe.right, size.height > safe.top + safe.bottom else {
-        return nil
-      }
+      guard size.width > safe.left + safe.right, size.height > safe.top + safe.bottom,
+        let hierarchy = content.source.sample(content, host, safe: safe)
+      else { return nil }
       let cover =
         (content.dialog ? content.window : window)?.styleMask.contains(.fullSizeContentView) == true
-      guard let hierarchy = content.source.sample(content, host, safe: safe) else { return nil }
       allocation = Allocation(
         size: size, safe: safe, cover: cover, hierarchy: hierarchy)
     }
@@ -112,9 +112,9 @@ struct AppRouteOwners {
     }
     if result == -2 {
       let source = content.map { Mount(generation: id.generation, pane: $0) }
-      pending[id.node] = Retry(id: id, source: source)
+      pending[id.node] = (id, source)
     } else if result >= 0 {
-      admitted[id.node] = allocation.map { Report(id: id, allocation: $0) }
+      admitted[id.node] = allocation.map { (id, $0) }
       if let content { content.source.changed(content, host) }
     }
     return result
@@ -132,13 +132,9 @@ struct AppRouteOwners {
   mutating func retry(_ host: SessionView) {
     for (node, request) in pending {
       pending[node] = nil
-      let content: AppRoutePane?
+      let content = request.source?.pane
       if let source = request.source {
-        guard let current = source.pane, pane(node, source.generation) === current
-        else { continue }
-        content = current
-      } else {
-        content = nil
+        guard let content, pane(node, source.generation) === content else { continue }
       }
       if update(host, request.id, content: content) == -2 { break }
     }

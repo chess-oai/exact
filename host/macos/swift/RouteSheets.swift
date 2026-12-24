@@ -33,71 +33,71 @@ final class AppRouteSheets {
 
   // Return the first group outside the document, if any.
   func prepare(_ groups: [[ExactSceneEntry]]) -> UInt32? {
+    pending = []
     var stacks: [[ExactSceneEntry]] = []
     for pages in groups {
-      guard let root = pages.first, pages.allSatisfy({ $0.node != 0 }),
-        let presentation = ScenePresentation(rawValue: root.presentation)
-      else {
-        pending = []
-        return nil
-      }
-      if presentation == .sheet || presentation == .modaloncompact || presentation == .inspector {
+      guard let root = pages.first, pages.allSatisfy({ $0.node != 0 }) else { return nil }
+      switch ScenePresentation(rawValue: root.presentation) {
+      case .sheet, .modaloncompact, .inspector:
         stacks.append(pages)
-      } else if presentation == .fullscreen {
-        if !stacks.isEmpty { stacks[stacks.count - 1].append(contentsOf: pages) }
-      } else {
-        pending = []
-        return nil
+      case .fullscreen:
+        if let index = stacks.indices.last { stacks[index].append(contentsOf: pages) }
+      default: return nil
       }
     }
     pending = stacks
     return stacks.first?.first?.modal_group
   }
 
-  // AppKit can synchronously move focus while beginning or ending a sheet.
-  // Only reconcile acknowledged entries. Leave a reentrant take in the engine.
-  @MainActor func settle(_ host: SessionView) {
-    let reconcile = pending != nil || retryAfterDrain
+  // AppKit can move focus while beginning or ending a sheet. Defer a
+  // reentrant take until focus is back and the current commands have run.
+  @discardableResult
+  @MainActor func settle(_ host: SessionView, beforeCommit: Bool = false) -> Bool {
+    let changed = pending != nil || retryAfterDrain
     guard !applying, ending == nil, !host.retired,
-      reconcile || chromeChanged || inspector.resized(host),
+      changed || chromeChanged || inspector.resized(host),
       let snapshot = host.snapshot, let document = host.window
-    else { return }
-    if reconcile && waitingForDialog(host) { return }
+    else { return false }
+    if changed && waitingForDialog(host) { return false }
+    let previous = host.routeOwners
     retryAfterDrain = false
     applying = true
-    defer {
-      applying = false
-      // A dialog can defer settlement until after the last scene.
-      host.routeRoots.restoreFocus(host)
-      if takeAgain {
-        takeAgain = false
-        DispatchQueue.main.async { [weak host] in host?.take() }
-      }
+    reconcile(host, snapshot, document, changed: changed)
+    applying = false
+    host.routeRoots.restoreFocus(host)
+    guard takeAgain else { return false }
+    takeAgain = false
+    if beforeCommit, !macCoreOffMain, !transitioning, windows.isEmpty,
+      host.routeOwners.needsFirstFit(since: previous, views: host.views)
+    {
+      return true
     }
-    if inspector.reconcile(host, snapshot, changed: reconcile) {
+    DispatchQueue.main.async { [weak host] in host?.take() }
+    return false
+  }
+
+  @MainActor private func reconcile(
+    _ host: SessionView, _ snapshot: Snapshot, _ document: NSWindow, changed: Bool
+  ) {
+    if inspector.reconcile(host, snapshot, changed: changed) {
       pending = nil
       if !macCoreOffMain { takeAgain = true }
       return
     }
     if retryAfterDrain { return }
-    // A released column still has its old width in this snapshot.
-    if pending?.isEmpty == false {
-      if takeAgain { return }
-      if macCoreOffMain, let session = host.session,
-        host.routeOwners.clearing || !macOwnersReleased(session)
-      {
-        retryAfterDrain = true
-        return
-      }
-    }
     if let stacks = pending {
-      var kept = 0
-      while kept < windows.count, kept < stacks.count,
-        let root = stacks[kept].first, windows[kept].visit == root.visit
-      {
-        kept += 1
+      // A released column still has its old width in this snapshot.
+      if !stacks.isEmpty {
+        if takeAgain { return }
+        if macCoreOffMain, let session = host.session,
+          host.routeOwners.clearing || !macOwnersReleased(session)
+        {
+          retryAfterDrain = true
+          return
+        }
       }
-      if windows.count > kept, let sheet = windows.last {
+      let keep = windows.elementsEqual(stacks.prefix(windows.count)) { $0.visit == $1.first?.visit }
+      if !keep, let sheet = windows.last {
         ending = sheet
         sheet.end(live: true)
         return

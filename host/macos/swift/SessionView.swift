@@ -460,13 +460,15 @@ final class SessionView: SessionViewBase {
         completeModuleCommands(self, accepted)
         settleMacAccessory(self)
         viewport.applied(self, session, revision)
-        routeSheets.settle(self)
+        let fit = routeSheets.settle(self, beforeCommit: outermost && accepted)
         pointerInput.revalidate(self)
         if accepted {
           scrollGeometry.schedule(self)
           drainAppHostCommands(self, session, ack)
           refreshAppSelection(self)
           reconcileMacServices(self, session)
+          // Apply the first measured split in this transaction. Nested takes cannot repeat it.
+          if fit { take() }
         }
       }
       drainClipboardWrites(self)

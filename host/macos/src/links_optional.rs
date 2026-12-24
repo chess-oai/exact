@@ -597,7 +597,11 @@ fn emit_router_and_href_links(selected: &SelectedPlan, header: &mut String, swif
   @inline(__always) var transitioning: Bool { false }
   @inline(__always) var probePending: Bool { false }
   @inline(__always) func deferTake() -> Bool { false }
-  @MainActor @inline(__always) func settle(_ host: SessionView) { host.routeRoots.restoreFocus(host) }
+  @discardableResult
+  @MainActor @inline(__always) func settle(_ host: SessionView, beforeCommit: Bool = false) -> Bool {
+    host.routeRoots.restoreFocus(host)
+    return false
+  }
   @inline(__always) func changedChrome() {}
   @inline(__always) func retry(_ host: SessionView) {}
   @inline(__always) func retire() {}
