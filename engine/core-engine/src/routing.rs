@@ -4,7 +4,7 @@ use exact_scene::{Entry, Presentation, Rows};
 #[derive(Default)]
 pub(super) struct Entries {
     pub rows: Rows<Entry>,
-    pub expanded: Option<alloc::rc::Rc<[exact_route::SplitSpec]>>,
+    pub pane_widths: Option<alloc::rc::Rc<alloc::collections::BTreeMap<u64, u32>>>,
     #[cfg(all(exact_native, exact_host_appkit))]
     pub history: Option<Box<crate::input::wheel::History>>,
     inspector: Option<Box<Inspector>>,
@@ -227,10 +227,13 @@ pub(super) fn projection<const DATA: bool, const ROUTES: bool, const SELECT: u32
     let router = routes.router(value).expect("validated router");
     let url = routes.spelled(value, |router| spelled(plan, router))??;
     let mut entries = Entries {
-        expanded: session.expanded_splits().cloned(),
+        pane_widths: session.pane_widths().cloned(),
         ..Entries::default()
     };
-    let splits = entries.expanded.as_deref().unwrap_or(routes.splits());
+    let splits = exact_route::SplitPanes {
+        specs: routes.splits(),
+        widths: entries.pane_widths.as_deref(),
+    };
     #[cfg(all(exact_native, exact_host_appkit))]
     if plan
         .handlers

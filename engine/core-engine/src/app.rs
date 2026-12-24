@@ -488,9 +488,10 @@ where
         let Some(router) = routes.router(value) else {
             return single();
         };
-        let splits = session
-            .expanded_splits()
-            .map_or(routes.splits(), |s| s.as_ref());
+        let splits = exact_route::SplitPanes {
+            specs: routes.splits(),
+            widths: session.pane_widths().map(|map| map.as_ref()),
+        };
         let projected = exact_route::project_stacks_with_presentation_requests(
             &routes.table,
             &router,

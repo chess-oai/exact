@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use exact_core::style_ir::{Display, StyleOperand, StylePropId, StyleValue};
 use exact_core::{CoreFault, SlotId, Turn};
 use exact_core_eval::routes::{
-    active_split_layout, project_stacks_with_presentation_requests, ColumnRect, SplitSpec,
+    active_split_layout, project_stacks_with_presentation_requests, ColumnRect, SplitPanes,
     StackPresentation, ViewportGeometry,
 };
 use exact_plan::{Plan, Value};
@@ -186,7 +186,7 @@ impl SavedPane {
 #[derive(Clone, Default)]
 pub(super) struct PaneStyleState {
     pub(super) saved: BTreeMap<SlotId, SavedPane>,
-    expanded: Option<alloc::rc::Rc<[SplitSpec]>>,
+    widths: Option<alloc::rc::Rc<BTreeMap<u64, u32>>>,
     pub(super) requests: Option<BTreeMap<u64, StackPresentation>>,
     pub(super) modal_bounds: BTreeMap<u32, (i32, i32)>,
 }
@@ -203,10 +203,10 @@ impl PaneStyleState {
 }
 
 impl<const DATA: bool, const SELECT: u32> super::Session<DATA, SELECT> {
-    pub fn expanded_splits(&self) -> Option<&alloc::rc::Rc<[SplitSpec]>> {
+    pub fn pane_widths(&self) -> Option<&alloc::rc::Rc<BTreeMap<u64, u32>>> {
         self.state
             .as_ref()
-            .and_then(|s| s.split_saved_styles.expanded.as_ref())
+            .and_then(|s| s.split_saved_styles.widths.as_ref())
     }
 
     pub fn presentation_request(&self, visit: u64) -> Option<StackPresentation> {
@@ -666,36 +666,30 @@ pub(super) fn route_columns(
             }
         }
     }
-    let expanded = &mut state.split_saved_styles.expanded;
-    let specs = routes.splits();
-    if sites.widths.is_empty() || specs.is_empty() {
-        *expanded = None;
+    // The outlet itself also carries a visit key, but only its panes can request widths.
+    let outlet_keyed: Vec<_> = sites
+        .keyed
+        .iter()
+        .filter_map(|&(s, v)| Some((s, v, enclosing_outlet(turn, s, &sites.outlets)?)))
+        .collect();
+    let widths = &mut state.split_saved_styles.widths;
+    if !has_splits || sites.widths.is_empty() {
+        *widths = None;
     } else {
-        let active = router.tabs.iter().find(|tab| tab.name == router.tab);
-        let widths: BTreeMap<_, _> = sites
-            .keyed
+        let requested: BTreeMap<_, _> = outlet_keyed
             .iter()
-            .filter_map(|(slot, visit)| {
-                let width = *sites.widths.get(slot)?;
-                let entry = active?.stack.iter().find(|entry| entry.id == *visit)?;
-                Some((entry.name.as_str(), width))
-            })
+            .filter_map(|&(slot, visit, _)| Some((visit, *sites.widths.get(&slot)?)))
             .collect();
-        let visible = || specs.iter().copied().filter_map(|spec| {
-            let name = routes.table.routes[spec.route].name.as_str();
-            match widths.get(name).copied() {
-                Some(0) => None,
-                Some(width) => Some(SplitSpec { width, ..spec }),
-                None => Some(spec),
-            }
-        });
-        if widths.is_empty() || visible().eq(specs.iter().copied()) {
-            *expanded = None;
-        } else if !expanded.as_ref().is_some_and(|old| visible().eq(old.iter().copied())) {
-            *expanded = Some(visible().collect::<Vec<_>>().into());
+        if requested.is_empty() {
+            *widths = None;
+        } else if widths.as_deref() != Some(&requested) {
+            *widths = Some(alloc::rc::Rc::new(requested));
         }
     }
-    let splits = expanded.as_deref().unwrap_or(specs);
+    let splits = SplitPanes {
+        specs: routes.splits(),
+        widths: widths.as_deref(),
+    };
     let projected = project_stacks_with_presentation_requests(
         &routes.table,
         &router,
@@ -723,12 +717,6 @@ pub(super) fn route_columns(
     if sites.outlets.is_empty() || (sites.keyed.is_empty() && sites.placeholders.is_empty()) {
         return Ok(());
     }
-    // Only panes strictly nested inside an outlet (`NavigationBack`) participate in column/modal bounds layout.
-    let outlet_keyed: Vec<_> = sites
-        .keyed
-        .iter()
-        .filter_map(|&(s, v)| Some((s, v, enclosing_outlet(turn, s, &sites.outlets)?)))
-        .collect();
     let outlet_placeholders: Vec<_> = sites
         .placeholders
         .iter()

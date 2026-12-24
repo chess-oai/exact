@@ -304,16 +304,17 @@ pub struct ActiveSplitLayout {
 /// (`LLP 1212.003` D1). Shared by pre-flush layout constraints, native `empty=` `Entry`
 /// projection, and host multi-pane frame publication so all three agree identically.
 #[allow(clippy::too_many_arguments)]
-pub fn active_split_layout(
+pub fn active_split_layout<'a>(
     router: &Router,
     projected: &[ProjectedVisit],
-    splits: &[SplitSpec],
+    splits: impl Into<SplitPanes<'a>>,
     geom: ViewportGeometry,
     outlet_x: u32,
     outlet_width: u32,
     rtl: bool,
     has_placeholder: bool,
 ) -> ActiveSplitLayout {
+    let splits = splits.into();
     let mut start = 0usize;
     let mut end = 0usize;
     for tab in &router.tabs {
@@ -339,12 +340,10 @@ pub fn active_split_layout(
         }
         let col = item.column.min(2);
         max_col = max_col.max(col);
-        let spec_width = item.route.checked_sub(1).and_then(|route_idx| {
-            splits
-                .iter()
-                .find(|s| s.route == route_idx as usize && s.is_open(geom))
-                .map(|s| s.width)
-        });
+        let spec_width = item
+            .route
+            .checked_sub(1)
+            .and_then(|route| splits.width(route as usize, item.visit_id, geom));
         if let Some(width) = spec_width {
             col_specs[col as usize] = Some(width);
         }
@@ -386,6 +385,38 @@ impl SplitSpec {
             } else {
                 geom.width_px >= self.min_width
             }
+    }
+}
+
+/// Declared splits and the widths requested by individual mounted visits.
+#[derive(Clone, Copy)]
+pub struct SplitPanes<'a> {
+    /// The route table sets the breakpoints and default widths.
+    pub specs: &'a [SplitSpec],
+    /// A zero width collapses just this visit.
+    pub widths: Option<&'a alloc::collections::BTreeMap<u64, u32>>,
+}
+
+impl<'a, T: AsRef<[SplitSpec]> + ?Sized> From<&'a T> for SplitPanes<'a> {
+    fn from(specs: &'a T) -> Self {
+        Self {
+            specs: specs.as_ref(),
+            widths: None,
+        }
+    }
+}
+
+impl SplitPanes<'_> {
+    fn width(self, route: usize, visit: u64, geom: ViewportGeometry) -> Option<u32> {
+        let spec = self
+            .specs
+            .iter()
+            .find(|s| s.route == route && s.is_open(geom))?;
+        match self.widths.and_then(|map| map.get(&visit)) {
+            Some(0) => None,
+            Some(&width) => Some(width),
+            None => Some(spec.width),
+        }
     }
 }
 
@@ -468,14 +499,15 @@ pub fn project_stacks_for_viewport(
 
 /// Resolve mounted pane overrides before grouping so a full-screen overlay retains
 /// its presenter across compact-to-regular width changes.
-pub fn project_stacks_with_presentation_requests(
+pub fn project_stacks_with_presentation_requests<'a>(
     table: &Table,
     router: &Router,
     presentations: &[StackPresentation],
-    splits: &[SplitSpec],
+    splits: impl Into<SplitPanes<'a>>,
     geom: ViewportGeometry,
     mut requested: impl FnMut(u64) -> Option<StackPresentation>,
 ) -> Vec<ProjectedVisit> {
+    let splits = splits.into();
     let width_class = geom.width_class();
     let total: usize = router.tabs.iter().map(|t| t.stack.len()).sum();
     let mut selected_tab_index: u32 = 0;
@@ -518,7 +550,7 @@ pub fn project_stacks_with_presentation_requests(
         let mut col_owner: [Option<usize>; 3] = [None; 3];
         let mut col_order: [u32; 3] = [0; 3];
         let mut col_top_out_idx: [Option<usize>; 3] = [None; 3];
-        let mut prev_base_route: Option<usize> = None;
+        let mut previous = None;
         for (idx, visit) in tab.stack.iter().enumerate() {
             let route_idx = lookup_route(visit.name.as_str());
             let route = route_idx.map_or(0, |i| i as u32 + 1);
@@ -548,12 +580,8 @@ pub fn project_stacks_with_presentation_requests(
                 modal_order += 1;
                 (0u8, ord)
             } else {
-                if let (Some(prev), Some(curr)) = (prev_base_route, route_idx) {
-                    let prev_split = splits
-                        .iter()
-                        .find(|s| s.route == prev)
-                        .copied()
-                        .filter(|s| s.is_open(geom));
+                if let (Some((prev, id)), Some(curr)) = (previous, route_idx) {
+                    let prev_split = splits.width(prev, id, geom);
                     if prev_split.is_some()
                         && (col_owner[col].is_none() || col_owner[col] == Some(prev))
                         && is_descendant(table, prev, curr)
@@ -562,7 +590,7 @@ pub fn project_stacks_with_presentation_requests(
                         col = (col + 1).min(2);
                     }
                 }
-                prev_base_route = route_idx;
+                previous = route_idx.map(|route| (route, visit.id));
                 let ord = col_order[col];
                 col_order[col] += 1;
                 col_top_out_idx[col] = Some(out.len());

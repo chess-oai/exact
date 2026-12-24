@@ -1075,3 +1075,70 @@ component App:
         check(&mut engine, 1, width);
     }
 }
+
+#[test]
+fn each_visit_of_a_split_keeps_its_own_width() {
+    let plan = compile(
+        r#"
+routes nav:
+  home "/" split width=320 minWidth=600:
+    detail "/detail"
+component App:
+  action follow(url: string):
+    nav = push(nav, url)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationSplit=(e.name == "home" && e.id != 0 ? "180" : "none") position="absolute" inset=0:
+          if e.name == "home":
+            button "Detail" press=follow("/detail") testId=`detail-${e.id}`
+          else:
+            button "Home" press=follow("/") testId=`home-${e.id}`
+"#,
+    );
+    let mut engine = CoreEngine::new(&plan, 1, host(sample_at(1024., 810.).viewport())).unwrap();
+    engine.open("/detail").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    for target in ["home-1", "detail-2"] {
+        let node = node_id(&mut engine, target);
+        assert_eq!(
+            engine.post(exact_engine_api::Event::Press { node }),
+            Verdict::Queued
+        );
+        assert_eq!(engine.run(), Verdict::Accepted);
+        sync_snapshot(&mut engine, &mut scene);
+    }
+    let columns = engine.column_rects();
+    assert_eq!(columns.len(), 3);
+    for (entry, _) in scene.entries() {
+        let column = entry.column as usize;
+        let width = [320, 180, 524][column];
+        assert_eq!(columns[column].width_px, width);
+        assert_eq!(scene.item(entry.node).unwrap().node.width, width as f32);
+    }
+}
+
+#[test]
+fn the_navigation_root_cannot_override_its_own_pane_width() {
+    let plan = compile(
+        r#"
+routes nav:
+  home "/" split width=320 minWidth=600:
+    detail "/detail"
+component App:
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigationSplit="102" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` position="absolute" inset=0:
+          text e.name
+          if e.name == "home":
+            box navigationSplit="placeholder" width=10 height=10
+"#,
+    );
+    let mut engine = CoreEngine::new(&plan, 1, host(sample_at(1024., 810.).viewport())).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    assert_eq!(engine.column_rects()[0].width_px, 320);
+}
