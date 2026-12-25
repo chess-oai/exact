@@ -6,6 +6,34 @@ fn site(map: &mut Instances<u32>, key: &str) {
 }
 
 #[test]
+fn a_row_reads_the_nearest_property_and_still_sees_higher_outer_slots() {
+    let mut live = Instances::<u32>::default();
+    let component = |outer, start, values| Frame {
+        outer,
+        component_use: Some((0, start, values)),
+        ..Frame::default()
+    };
+    let parent = live.push_frame(component(Context::default(), 20, Rc::from([1, 2])));
+    let child = live.push_frame(component(parent, 19, Rc::from([3, 4])));
+    let row = live.push_frame(Frame {
+        outer: child,
+        index: Some(0),
+        ..Frame::default()
+    });
+    assert_eq!(row.component_prop(18), None);
+    assert_eq!(row.component_prop(20), Some(&4));
+    assert_eq!(row.component_prop(21), Some(&2));
+    assert_eq!(row.component_prop(22), None);
+    // The bound answers before any frame is read.
+    let closed = Context(Some(Rc::new(Frame {
+        component_use: Some((0, 20, Rc::from([1u32]))),
+        prop_end: 20,
+        ..Frame::default()
+    })));
+    assert_eq!(closed.component_prop(20), None);
+}
+
+#[test]
 fn staged_fields_keep_the_rendered_entries() {
     let mut live = Instances::default();
     let mut render = Instances::default();
