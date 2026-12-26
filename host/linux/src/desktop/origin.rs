@@ -119,6 +119,27 @@ impl Collection for Local {
     }
 }
 
+pub(super) fn open_collecting(
+    selection: exact_engine_origin::SelectedCollection,
+    font: &text::Font,
+    size: (u32, u32),
+    links: exact_core_plan::Links,
+    launch: exact_origin_start::Launched,
+) -> Result<Collecting, String> {
+    Collecting::from_styled_selection(
+        selection,
+        1,
+        Box::new(font.measurer()),
+        viewport(size),
+        links,
+        Origin {
+            app_id: launch.app_id,
+            epoch: launch.epoch,
+            draws: Draws::Live(Box::new(draw)),
+        },
+    )
+}
+
 pub(super) fn draw() -> [u8; 16] {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).expect("system randomness for a new collection key");

@@ -74,11 +74,12 @@ fn mount(c: &Control) -> Native {
 }
 
 fn mount_with(cache: &native::Mounts, c: &Control) -> Native {
-    let mut native = Native::create(
+    let mut native = Native::bind(
         c,
         mpsc::channel().0,
         Rc::default(),
         cache,
+        None,
         #[cfg(feature = "providers")]
         &Default::default(),
     )
@@ -906,11 +907,12 @@ fn seeded_pressable_owns_its_face_and_keyboard_focus() {
         c.kind = kind;
         c.group = group;
         c.role = role;
-        let mut control = Native::create(
+        let mut control = Native::bind(
             c,
             tx.clone(),
             Rc::new(Cell::new(0)),
             &mounts,
+            None,
             #[cfg(feature = "providers")]
             &views::Registry::default(),
         )
@@ -966,11 +968,12 @@ fn seeded_pressable_click_keeps_its_generation() {
     let (tx, rx) = mpsc::channel();
     let mounts = native::Mounts::default();
     let bind = |c: &Control| {
-        let mut native = Native::create(
+        let mut native = Native::bind(
             c,
             tx.clone(),
             Rc::default(),
             &mounts,
+            None,
             #[cfg(feature = "providers")]
             &Default::default(),
         )
@@ -1015,11 +1018,12 @@ fn seeded_bare_caption_shares_only_matching_runs_in_one_window() {
     let controls = replies(host, [Action::End]).remove(0).controls;
     let mut sources = raster::Sources::default();
     let bind = |c: &Control, sources: &mut raster::Sources| {
-        let mut button = Native::create(
+        let mut button = Native::bind(
             c,
             mpsc::channel().0,
             Rc::default(),
             &Default::default(),
+            None,
             #[cfg(feature = "providers")]
             &Default::default(),
         )

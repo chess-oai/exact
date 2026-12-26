@@ -453,11 +453,12 @@ impl WindowState {
             let mut native = if reuse {
                 old.remove(&target).unwrap()
             } else {
-                let mut new = Native::create(
+                let mut new = Native::bind(
                     &c,
                     self.input.clone(),
                     self.serial.clone(),
                     &self.mounts,
+                    None,
                     #[cfg(feature = "providers")]
                     &self.views,
                 )?;
@@ -725,24 +726,19 @@ fn with_sends(
     let name = app.name.clone();
     let start = worker::work::<false, _, _>(plan, false, catalogue, move |plan| {
         let path = data_dir(&app)?.join("submissions");
-        let http = crate::sends::Sends::open(&path, plan, sender)?;
+        let http = crate::sends::Service::open(&path, plan)?.window(
+            1,
+            sender,
+            std::sync::Arc::default(),
+            || {},
+        )?;
         Ok((app.images, calls, http))
     });
     window(name, options, start)
 }
 
 #[cfg(feature = "queries")]
-pub fn run_queries() -> Result<(), String> {
-    queries(api::Provider::Queries)
-}
-
-#[cfg(feature = "query-clock")]
-pub fn run_timed_queries() -> Result<(), String> {
-    queries(api::Provider::TimedQueries)
-}
-
-#[cfg(feature = "queries")]
-fn queries(provider: api::Provider) -> Result<(), String> {
+pub fn run_queries(provider: api::Provider) -> Result<(), String> {
     let Some((bundle, dev, entry)) = package_for::<false>(provider)? else {
         return Ok(());
     };

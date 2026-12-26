@@ -1,0 +1,17 @@
+[package]
+name = "exact-plan-fields"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Static checks for state owned by native text fields"
+
+[features]
+range-text = []
+
+[dependencies]
+exact-core-plan = { path = "../../../engine/core-plan" }
+exact-plan = { path = "../.." }
+
+[dev-dependencies]
+contract = { path = "../../../contract/cli" }

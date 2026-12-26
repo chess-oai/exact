@@ -23,8 +23,8 @@ pub(super) const LINKS: Links = Links {
     ..exact_core_link::dynamic(StyleColumn::Neutral)
 };
 
-pub(super) use exact_windows::field::admit::check_input;
-use exact_windows::field::admit::{check_writers, field_slot};
+pub(super) use exact_plan_fields::check_input;
+use exact_plan_fields::{check_writers, field_slot};
 
 pub enum AppPlan {
     Display(exact_windows::Program),

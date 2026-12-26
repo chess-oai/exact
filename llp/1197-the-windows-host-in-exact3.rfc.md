@@ -938,8 +938,10 @@ A packaged display with its own field presenter can select
 `Sources::SINGLE_INPUT`. Admit one permanent, labeled input or textarea
 outside scroll areas and conditional or repeated rows. Give it a
 constant initial string and a maximum of 1 to 4,096 UTF-16 units.
-Use the [form rules](../host/windows/src/field/admit.rs) for properties
-and the assignment. Only its input action may write the slot.
+The display and the fixed form use the same [field checks](../plan/analysis/fields/src/lib.rs).
+The check reads the binding and its input action together. Only that action
+may write the slot. The [writer test](../plan/analysis/fields/tests/writers.rs)
+checks the different rules for later assignments on each surface.
 In a packaged display the assignment can precede literal writes to
 other transient state. Accept only number, string and boolean literals.
 Reject a transformed input, another write to the field, a computed

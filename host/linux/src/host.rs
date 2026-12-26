@@ -382,22 +382,10 @@ where
         links: Links,
         platform: Box<dyn exact_scene::text::StyledPlatform>,
     ) -> Result<Self, String> {
-        let mut host = Self::open_measured(plan, url, calls, http, size, links, platform)?;
+        let mut host =
+            Self::start_measured(plan, (1, url, |_| {}), calls, http, size, links, platform)?;
         host.settle()?;
         Ok(host)
-    }
-
-    /// A world supplies its first public record before taking the initial revision.
-    pub(crate) fn open_measured(
-        plan: Plan,
-        url: &str,
-        calls: C,
-        http: H,
-        size: (u32, u32),
-        links: Links,
-        platform: Box<dyn exact_scene::text::StyledPlatform>,
-    ) -> Result<Self, String> {
-        Self::start_measured(plan, (1, url, |_| {}), calls, http, size, links, platform)
     }
 
     pub fn snapshot(&self) -> &Snapshot {

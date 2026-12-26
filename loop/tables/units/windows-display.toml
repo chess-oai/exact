@@ -5,5 +5,5 @@ readings_ms = [2432, 2441, 2238, 2195, 2232]
 
 gate = true
 package = "exact-windows"
-paths = ["host/windows", "host/linux/src", "host/linux/Cargo.toml", "host/linux/tests/split.contract", "host/linux/tests/support/panes.rs", "apps/files", "apps/sheet", "apps/player", "apps/chat", "apps/local-chat", "apps/hello/app.contract", "apps/web-fixture/requests/scalar.contract", "apps/web-fixture/routes/links/app.contract"]
+paths = ["host/windows", "plan/analysis/fields", "host/linux/src", "host/linux/Cargo.toml", "host/linux/tests/split.contract", "host/linux/tests/support/panes.rs", "apps/files", "apps/sheet", "apps/player", "apps/chat", "apps/local-chat", "apps/hello/app.contract", "apps/web-fixture/requests/scalar.contract", "apps/web-fixture/routes/links/app.contract"]
 reason = "Run a compiled plan through the shared CPU display on any build host. Verify plan admission, displayed targets, navigation, DPI changes, focus and refused frames without opening a window."

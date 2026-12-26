@@ -190,11 +190,12 @@ fn seeded_square_fill_skips_css_and_restores_shaped_faces() {
     c.role = Role::Button;
     c.group = false;
     let (tx, _rx) = mpsc::channel();
-    let mut button = Native::create(
+    let mut button = Native::bind(
         c,
         tx,
         Rc::new(Cell::new(0)),
         &Default::default(),
+        None,
         #[cfg(feature = "providers")]
         &views::Registry::default(),
     )
@@ -264,11 +265,12 @@ fn seeded_bare_caption_changes_keep_one_button() {
     c.runs.clear();
     c.name.clear();
     let (tx, rx) = mpsc::channel();
-    let mut control = Native::create(
+    let mut control = Native::bind(
         c,
         tx,
         Rc::new(Cell::new(0)),
         &Default::default(),
+        None,
         #[cfg(feature = "providers")]
         &views::Registry::default(),
     )
@@ -405,11 +407,12 @@ fn seeded_button_drops_its_pressed_state_when_toggle_ends() {
         .find(|c| c.target == target)
         .unwrap();
     let (tx, rx) = mpsc::channel();
-    let mut button = Native::create(
+    let mut button = Native::bind(
         c,
         tx,
         Rc::new(Cell::new(0)),
         &Default::default(),
+        None,
         #[cfg(feature = "providers")]
         &Default::default(),
     )
@@ -1270,11 +1273,12 @@ fn seeded_local_caret_repaints_the_retained_editor_and_resets() {
     for multiline in [false, true] {
         c.multiline = multiline;
         let (tx, _rx) = mpsc::channel();
-        let mut field = Native::create(
+        let mut field = Native::bind(
             c,
             tx,
             Rc::new(Cell::new(0)),
             &Default::default(),
+            None,
             #[cfg(feature = "providers")]
             &views::Registry::default(),
         )

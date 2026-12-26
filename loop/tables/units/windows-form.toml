@@ -5,5 +5,5 @@ readings_ms = [921, 848, 874, 876, 858]
 
 gate = true
 package = "exact-windows-form"
-paths = ["host/windows", "host/linux/src", "apps/notes/document"]
+paths = ["host/windows", "plan/analysis/fields", "host/linux/src", "apps/notes/document"]
 reason = "Reopen a Markdown note, refuse conflicting saves and check both field policies. Reject stale, foreign and repeated edits and keep password ink out of the background painter."

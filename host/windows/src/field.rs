@@ -1,7 +1,7 @@
 //! A native text field keeps its own draft, history and text service binding.
-pub mod admit;
 use crate::{Display, Host, Input, Message, Sources, Targets};
 use display::{host::TerminalNodeMeta, Rect};
+pub use exact_plan_fields::{self as admit, Keyboard};
 use exact_scene::{flag, Kind};
 use exact_windows_editor::{Edit, Field};
 use std::sync::{atomic::Ordering, Arc};
@@ -10,32 +10,6 @@ use std::sync::{atomic::Ordering, Arc};
 mod control;
 #[cfg(windows)]
 pub use control::{wheel_lines, Control, FieldHost};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Keyboard {
-    Text,
-    Digits,
-    Decimal,
-    Email,
-    Tel,
-    Url,
-    Search,
-}
-
-impl Keyboard {
-    pub fn parse(mode: &str) -> Result<Self, String> {
-        match mode.to_ascii_lowercase().as_str() {
-            "text" => Ok(Self::Text),
-            "numeric" | "number" => Ok(Self::Digits),
-            "decimal" => Ok(Self::Decimal),
-            "email" => Ok(Self::Email),
-            "tel" => Ok(Self::Tel),
-            "url" => Ok(Self::Url),
-            "search" => Ok(Self::Search),
-            _ => Err("use text, numeric, decimal, email, tel, url or search for inputmode".into()),
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct Face {

@@ -1128,9 +1128,11 @@ fn boxed<const HARDWARE: bool>(
     let widths = points.map(pixel);
     let plain = points == [0.; 4];
     if plain && corners == SQUARE && rgba & 255 != 0 {
-        if let Some(strips) = hairline::rule(bounds, grid, area, clip) {
+        if let Some(strips) = hairline::rule(bounds, grid, area, clip.rect, rgba) {
             finish::<HARDWARE>(frame, batch, native);
-            hairline::fill(frame, strips, rgba, clip);
+            for (strip, color) in strips {
+                frame.fill(strip, SQUARE, clip, color);
+            }
             return widths;
         }
     }
@@ -1154,15 +1156,26 @@ fn boxed<const HARDWARE: bool>(
             paint.left_light,
         ]
         .map(|colour| faded(colour, alpha));
-        hairline::border(
-            frame,
-            (area, corners),
-            clip,
-            grid.widths(rect, widths),
-            points,
-            colours,
-            grid.scale(),
-        );
+        let mut pixels = grid.widths(rect, widths);
+        let (sx, sy) = grid.scale();
+        let mut partial = [0; 4];
+        let edge = std::array::from_fn(|i| {
+            let width = points[i];
+            if width > 0. && width < 1. {
+                let px = width * [sy, sx, sy, sx][i];
+                pixels[i] = px as i32;
+                partial[i] = hairline::ink(colours[i], px.fract());
+                return i32::from(px.fract() > 0.);
+            }
+            0
+        });
+        if pixels != [0; 4] {
+            frame.border(area, corners, pixels, colours, clip);
+        }
+        if edge != [0; 4] {
+            let (inside, radii) = inner(area, corners, pixels);
+            frame.border(inside, radii, edge, partial, clip);
+        }
     }
     widths
 }

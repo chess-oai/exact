@@ -141,6 +141,7 @@ members = [
     "num",
     "plan",
   "plan/analysis",
+  "plan/analysis/fields",
   "plan/kernel-helpers",
   "plan/observe",
     "painted",

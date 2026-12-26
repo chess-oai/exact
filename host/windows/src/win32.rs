@@ -84,18 +84,15 @@ pub fn run(plan: Plan) -> Result<(), String> {
 }
 
 pub fn run_program(program: Program) -> Result<(), String> {
-    #[cfg(feature = "directwrite")]
-    let program = program.with_directwrite();
-    launch(App {
-        program,
-        calls: (),
-        animation: None,
-    })
+    start(program, ())
 }
 
 /// Launch the plan built into a product with the provider for this window.
 pub fn run_with_calls<C: crate::Sources>(plan: Plan, calls: C) -> Result<(), String> {
-    let program = Program::checked(plan, "/", &calls)?;
+    start(Program::checked(plan, "/", &calls)?, calls)
+}
+
+fn start<C: crate::Sources>(program: Program, calls: C) -> Result<(), String> {
     #[cfg(feature = "directwrite")]
     let program = program.with_directwrite();
     launch(App {
@@ -297,7 +294,17 @@ unsafe fn initial_size(hwnd: HWND) -> Result<(), String> {
     position(hwnd, rect, SWP_NOMOVE)
 }
 
-unsafe fn position(hwnd: HWND, r: RECT, flags: SET_WINDOW_POS_FLAGS) -> Result<(), String> {
+#[cfg(any(feature = "system-theme", feature = "titlebar"))]
+pub(super) unsafe fn frame_attribute(hwnd: HWND, attribute: i32, value: u32) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    DwmSetWindowAttribute(hwnd, attribute as u32, (&raw const value).cast(), 4);
+}
+
+pub(super) unsafe fn position(
+    hwnd: HWND,
+    r: RECT,
+    flags: SET_WINDOW_POS_FLAGS,
+) -> Result<(), String> {
     let size = (r.right - r.left, r.bottom - r.top);
     let flags = flags | SWP_NOZORDER | SWP_NOACTIVATE;
     if SetWindowPos(hwnd, null_mut(), r.left, r.top, size.0, size.1, flags) == 0 {
@@ -317,16 +324,11 @@ unsafe fn pump<C: crate::Sources>(hwnd: HWND, app: App<C>) -> Result<(), String>
             .media()
             .filter(|_| C::SYSTEM_PLAYBACK && C::MEDIA_KEYS)
             .map(|files| {
-                std::sync::Arc::new(
-                    playback::Status::new(
-                        C::SYSTEM_TRACKS,
-                        match files {
-                            crate::MediaFiles::Snapshots(items) => items.len(),
-                            crate::MediaFiles::Selected(items) => items.len(),
-                        },
-                    )
-                    .into(),
-                )
+                let count = match files {
+                    crate::MediaFiles::Snapshots(items) => items.len(),
+                    crate::MediaFiles::Selected(items) => items.len(),
+                };
+                std::sync::Arc::new(playback::Status::new(C::SYSTEM_TRACKS, count).into())
             }),
         caption: app.program.caption.then(Default::default),
         #[cfg(feature = "post-attention")]

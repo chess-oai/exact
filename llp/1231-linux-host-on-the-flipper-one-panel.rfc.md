@@ -98,7 +98,8 @@ These are the system interface's own rules, from its guide to writing an app (`d
   - For opaque fills with four equal corners under a rectangular clip, fit the radii once. Each row has equal insets on both sides. Write the intersection of that span and the visible rectangle. The filled pixels must match those selected by inversion, including a clipped or oversized corner.
   - A presenter can collect opaque fills with equal circular corners under rectangular clips. Keep the fitted radius, unclipped box and visible edges in paint order. Cap the list at 65,536 and the longest box edge at 16,384 pixels so doubled distances fit the shader's integer arithmetic. At the first unsupported draw or exceeded bound, replay the prefix into the frame and finish there in the same walk. Input and scroll records are collected on either path.
   - Preserve fractional thickness for borders and square-ended, unbordered
-    rules narrower than a layout point. Snap the ends like other box edges
+    rules narrower than a layout point. Draw the whole pixels first. Blend the
+    remaining fraction into the inner edge of the border. Snap the ends like other box edges
     (`half_point_divider_and_border_have_the_same_coverage`).
     The presenter may supply the platform selection colour for the local palette
     even when the selected box has no background colour

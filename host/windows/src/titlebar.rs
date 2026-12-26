@@ -1,5 +1,6 @@
 //! Opt-in caption for a Win32 window presenting CPU frames (LLP 1197 D1).
 mod surface;
+use crate::win32::{frame_attribute, position};
 
 use std::{
     cell::Cell,
@@ -112,19 +113,9 @@ impl Cutout {
             return;
         }
         if let Some(dark) = surface::dark(color) {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-                (&dark as *const u32).cast(),
-                4,
-            );
+            frame_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
         }
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR as u32,
-            (&color as *const u32).cast(),
-            4,
-        );
+        frame_attribute(hwnd, DWMWA_CAPTION_COLOR, color);
     }
 }
 
@@ -169,16 +160,8 @@ impl TitleBar {
             DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
             return Err("could not install the title bar".into());
         }
-        if SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        ) == 0
-        {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
+        if position(hwnd, RECT::default(), flags).is_err() {
             if RemoveWindowSubclass(hwnd, Some(message), 0) != 0 {
                 drop(Rc::from_raw(data));
             }
@@ -265,12 +248,10 @@ impl TitleBar {
             return HTCLIENT as LRESULT;
         }
         if p.y < b.edge && b.edge > 0 {
-            return if p.x < 0 {
-                HTTOPLEFT
-            } else if p.x >= b.width {
-                HTTOPRIGHT
-            } else {
-                HTTOP
+            return match p.x {
+                ..0 => HTTOPLEFT,
+                x if x >= b.width => HTTOPRIGHT,
+                _ => HTTOP,
             } as LRESULT;
         }
         for (rect, code) in b.buttons.iter().flatten() {
@@ -296,12 +277,7 @@ unsafe fn caption_buttons(hwnd: HWND, origin: POINT) -> [Option<(RECT, u32)>; 3]
         cbSize: size_of::<TITLEBARINFOEX>() as u32,
         ..Default::default()
     };
-    SendMessageW(
-        hwnd,
-        WM_GETTITLEBARINFOEX,
-        0,
-        (&mut info as *mut TITLEBARINFOEX) as LPARAM,
-    );
+    SendMessageW(hwnd, WM_GETTITLEBARINFOEX, 0, (&raw mut info) as LPARAM);
     [(2, HTMINBUTTON), (3, HTMAXBUTTON), (5, HTCLOSE)].map(|(i, code)| {
         let mut rect = info.rgrect[i];
         // Windows still draws a disabled button, so it keeps its place.
@@ -356,12 +332,10 @@ unsafe extern "system" fn message(
         DefSubclassProc(hwnd, msg, w, l);
         // Keep the other three frame edges. A maximized window extends
         // above the work area by the thickness of its resize frame.
-        let top = if IsZoomed(hwnd) != 0 {
-            border(GetDpiForWindow(hwnd))
-        } else {
-            0
-        };
-        (*params).rgrc[0].top = outer.top + top;
+        (*params).rgrc[0].top = outer.top;
+        if IsZoomed(hwnd) != 0 {
+            (*params).rgrc[0].top += border(GetDpiForWindow(hwnd));
+        }
         return 0;
     }
     match msg {

@@ -963,24 +963,6 @@ impl Native {
                 || self.widget.is::<ProgressBar>() == (c.state & state::VALUED != 0))
     }
 
-    pub fn create(
-        c: &Control,
-        tx: Sender<Action>,
-        serial: Rc<Cell<u64>>,
-        mounts: &Mounts,
-        #[cfg(feature = "providers")] views: &views::Registry,
-    ) -> Result<Self, String> {
-        Self::bind(
-            c,
-            tx,
-            serial,
-            mounts,
-            None,
-            #[cfg(feature = "providers")]
-            views,
-        )
-    }
-
     pub(super) fn bind(
         c: &Control,
         tx: Sender<Action>,

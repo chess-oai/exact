@@ -25,12 +25,9 @@ impl Rect {
     /// boxes that share an edge in layout share it on the display.
     pub fn snap(x: f32, y: f32, w: f32, h: f32) -> Self {
         let [left, top, right, bottom] = [x, y, x + w, y + h].map(pixel);
-        Self {
-            x: left,
-            y: top,
-            w: right.saturating_sub(left).max(0),
-            h: bottom.saturating_sub(top).max(0),
-        }
+        let w = right.saturating_sub(left).max(0);
+        let h = bottom.saturating_sub(top).max(0);
+        Self::new(left, top, w, h)
     }
 
     pub fn intersect(self, other: Self) -> Self {
@@ -560,21 +557,16 @@ impl Frame {
         let clip = if round { Clip::to(clip.rect) } else { clip };
         let own = mask.first().is_some_and(circle);
         let mask = if own { &mask[1..] } else { mask };
-        let draw = |pixel: &mut u32, rgba, x, y| {
-            let opacity = if round || own {
-                circle_alpha(dest.w as f32 * 0.5, x, y, alpha)
-            } else {
-                alpha
-            };
-            blend(pixel, faded(rgba, opacity));
-        };
         let width = dest.w as usize;
+        let radius = (round || own).then_some(dest.w as f32 * 0.5);
         self.rows(mask, clip.within(dest), |x, y, row| {
-            let src_y = (y - dest.y) as usize * h / dest.h as usize;
+            let dy = (y - dest.y) as usize;
+            let src_y = dy * h / dest.h as usize;
             let samples = &src.pixels[src_y * w..][..w];
             for (dx, pixel) in ((x - dest.x) as usize..).zip(row) {
                 let src_x = if w == width { dx } else { dx * w / width };
-                draw(pixel, samples[src_x], dx, (y - dest.y) as usize);
+                let opacity = radius.map_or(alpha, |r| circle_alpha(r, dx, dy, alpha));
+                blend(pixel, faded(samples[src_x], opacity));
             }
         });
     }

@@ -154,38 +154,29 @@ pub(super) fn outlet_geometry<const DATA: bool, const SELECT: u32>(
     session: &Session<DATA, SELECT>,
     fallback_width: u32,
 ) -> (u32, u32, bool, bool) {
+    use exact_core::scene_delta::StringProperty::NavigationBack;
     let reader = session.reader();
-    let mut outlet_x = 0u32;
-    let mut outlet_w = fallback_width;
-    let mut rtl = false;
-    let mut found_outlet = false;
-    let mut has_placeholder = false;
-    for i in 0..reader.len() {
-        let Some(node) = reader.node_at(i) else {
-            continue;
-        };
-        if !found_outlet
-            && node
-                .properties
-                .string(exact_core::scene_delta::StringProperty::NavigationBack)
-                .is_some()
-        {
-            if let Some(layout) = node.layout {
-                let w = u32::try_from((layout.rect.width / 64).max(0)).unwrap_or(0);
-                let x = u32::try_from((layout.rect.x / 64).max(0)).unwrap_or(0);
-                if w > 0 {
-                    outlet_x = x;
-                    outlet_w = w;
-                }
-                rtl = layout.direction == exact_core::style_ir::Direction::Rtl;
-                found_outlet = true;
-            }
+    let mut outlet = None;
+    let mut placeholder = false;
+    for node in (0..reader.len()).filter_map(|i| reader.node_at(i)) {
+        if outlet.is_none() && node.properties.string(NavigationBack).is_some() {
+            outlet = node.layout;
         }
-        if !has_placeholder && publication::is_split_placeholder(&node) {
-            has_placeholder = true;
+        placeholder = placeholder || publication::is_split_placeholder(&node);
+        if outlet.is_some() && placeholder {
+            break;
         }
     }
-    (outlet_x, outlet_w, rtl, has_placeholder)
+    let Some(layout) = outlet else {
+        return (0, fallback_width, false, placeholder);
+    };
+    let rtl = layout.direction == exact_core::style_ir::Direction::Rtl;
+    let width = u32::try_from(layout.rect.width / 64).unwrap_or(0);
+    if width == 0 {
+        return (0, fallback_width, rtl, placeholder);
+    }
+    let x = u32::try_from(layout.rect.x / 64).unwrap_or(0);
+    (x, width, rtl, placeholder)
 }
 
 /// True iff resizing between `old` and `next` crosses any `plan.route_splits` `min_width`

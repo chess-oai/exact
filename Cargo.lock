@@ -3600,6 +3600,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "exact-plan-fields"
+version = "0.1.0"
+dependencies = [
+ "contract",
+ "exact-core-plan",
+ "exact-plan",
+]
+
+[[package]]
 name = "exact-plan-kernel-helpers"
 version = "0.1.0"
 dependencies = [
@@ -4415,6 +4424,7 @@ dependencies = [
  "exact-linux",
  "exact-linux-api",
  "exact-plan",
+ "exact-plan-fields",
  "exact-scene",
  "exact-windows-editor",
  "exact-windows-password",
@@ -4453,6 +4463,7 @@ dependencies = [
  "exact-core-plan",
  "exact-linux",
  "exact-plan",
+ "exact-plan-fields",
  "exact-scene",
  "exact-schema",
  "exact-windows",

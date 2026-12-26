@@ -1,0 +1,8 @@
+check = "cargo test -p exact-plan-fields"
+measured_ms = 446
+budget_ms = 900
+readings_ms = [446, 382, 396, 373, 368]
+gate = true
+package = "exact-plan-fields"
+paths = ["plan/analysis/fields"]
+reason = "Check which state an input handler can change in a form and in a display."

@@ -346,7 +346,7 @@ fn seeded_sibling_ranks_change_order_but_leave_ties_in_source_order() {
         let plan = contract::compile(&source).unwrap();
         let host: Host = Host::boot(plan, "/", (), (), (64, 48)).unwrap();
         let mut quads = Vec::new();
-        host.stage_quads(Vec::new(), &mut quads);
+        host.stage_layers::<false>(Vec::new(), &mut quads, |_| Default::default());
         quads.into_iter().map(|q| q.rgba).collect::<Vec<_>>()
     };
     let high = "position=\"relative\" z-index=2";

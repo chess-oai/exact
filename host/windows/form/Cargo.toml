@@ -30,6 +30,7 @@ contract = { path = "../../../contract/cli" }
 [dependencies]
 tempfile = { version = "3", optional = true }
 exact-plan = { path = "../../../plan" }
+exact-plan-fields = { path = "../../../plan/analysis/fields" }
 exact-core-plan = { path = "../../../engine/core-plan" }
 exact-core-link = { path = "../../../engine/core-link" }
 display = { package = "exact-linux", path = "../../linux" }

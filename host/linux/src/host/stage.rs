@@ -336,26 +336,6 @@ where
     }
 
     /// Register this session with the app before opening its URL.
-    pub fn boot_window(
-        app: &Arc<ExactApp>,
-        id: u64,
-        url: &str,
-        backends: (C, H),
-        size: (u32, u32),
-        links: Links,
-        wake: impl Fn() + Send + Sync + 'static,
-    ) -> Result<Self, String> {
-        Self::boot_window_measured(
-            app,
-            (id, url),
-            backends,
-            size,
-            links,
-            wake,
-            Box::new(font::Measurer),
-        )
-    }
-
     pub fn boot_window_measured(
         app: &Arc<ExactApp>,
         (id, url): (u64, &str),
@@ -543,11 +523,6 @@ where
         )
     }
 
-    /// The presenter must draw the returned batch over the base frame, including on expose.
-    pub fn stage_quads(&self, pixels: Vec<u32>, quads: &mut Vec<crate::paint::Quad>) -> Painted {
-        self.stage_effects(pixels, quads, |_| Effect::default())
-    }
-
     /// Only for a presenter that samples the offsets on every committed turn.
     pub fn project_positions(&mut self) -> Option<()> {
         self.engine.project_positions()
@@ -555,16 +530,6 @@ where
 
     pub fn presentation_offsets(&self) -> Option<(u64, &[(u32, i16, i16)])> {
         self.engine.presentation_offsets()
-    }
-
-    /// Paint a sample of this snapshot, including its input targets, without a layout edit.
-    pub fn stage_effects(
-        &self,
-        pixels: Vec<u32>,
-        quads: &mut Vec<crate::paint::Quad>,
-        effect: impl Fn(u32) -> Effect,
-    ) -> Painted {
-        self.stage_layers::<false>(pixels, quads, effect)
     }
 
     /// Draw without native controls or per-frame effects. Only a presented

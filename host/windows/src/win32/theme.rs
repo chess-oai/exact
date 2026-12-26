@@ -4,7 +4,7 @@ use windows::{
     Foundation::TypedEventHandler,
     UI::ViewManagement::{UIColorType, UISettings},
 };
-use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE;
 
 pub(super) struct Watch(UISettings, i64);
 
@@ -41,11 +41,6 @@ pub(super) unsafe fn watch(
     });
     let cookie = settings.ColorValuesChanged(&changed).ok();
     update(&settings, &targets);
-    DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-        (&1i32 as *const i32).cast(),
-        4,
-    );
+    super::frame_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
     Some(Watch(settings, cookie?))
 }

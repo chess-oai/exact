@@ -1,11 +1,39 @@
 //! Only the mounted input may change its bound string.
-use super::Keyboard;
+
 use exact_core_plan::{
     direct,
     vocab::{NodeType, PropId},
 };
-use exact_plan::{asm::Asm, BindingKind, EventKind, NodesRow, Opcode, Plan, SlotsId, TypeKind};
+use exact_plan::{
+    asm::Asm, ActionsId, BindingKind, EventKind, NodesRow, Opcode, Plan, SlotsId, TypeKind,
+};
 use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keyboard {
+    Text,
+    Digits,
+    Decimal,
+    Email,
+    Tel,
+    Url,
+    Search,
+}
+
+impl Keyboard {
+    pub fn parse(mode: &str) -> Result<Self, String> {
+        match mode.to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "numeric" | "number" => Ok(Self::Digits),
+            "decimal" => Ok(Self::Decimal),
+            "email" => Ok(Self::Email),
+            "tel" => Ok(Self::Tel),
+            "url" => Ok(Self::Url),
+            "search" => Ok(Self::Search),
+            _ => Err("use text, numeric, decimal, email, tel, url or search for inputmode".into()),
+        }
+    }
+}
 
 pub fn check_input(text: &str) -> Result<(), String> {
     if text.contains(['\r', '\n']) {
@@ -44,26 +72,34 @@ fn constant_spellcheck(plan: &Plan, code: &[u8]) -> bool {
     })
 }
 
+/// Return the slot to reserve for a form field. Record its submit handler
+/// so the form can check it once all fields are known.
 pub fn field_slot(
     plan: &Plan,
     node: NodesRow,
     embedded: bool,
     allow_markdown: bool,
-    actions: &mut BTreeSet<exact_plan::ActionsId>,
+    actions: &mut BTreeSet<ActionsId>,
     computed_inputs: &mut Vec<String>,
 ) -> Result<Option<SlotsId>, String> {
-    inspect(
+    let binding = inspect(
         plan,
         node,
         embedded,
         allow_markdown,
         Surface::Form(actions),
         computed_inputs,
-    )
+    )?;
+    Ok(binding.map(|field| field.slot))
+}
+
+struct Binding {
+    slot: SlotsId,
+    input: Option<ActionsId>,
 }
 
 enum Surface<'a> {
-    Form(&'a mut BTreeSet<exact_plan::ActionsId>),
+    Form(&'a mut BTreeSet<ActionsId>),
     Display,
 }
 
@@ -74,7 +110,7 @@ fn inspect(
     allow_markdown: bool,
     mut surface: Surface,
     computed_inputs: &mut Vec<String>,
-) -> Result<Option<SlotsId>, String> {
+) -> Result<Option<Binding>, String> {
     let field = match NodeType::from_wire(node.node_type) {
         Some(NodeType::View | NodeType::Text) if node.handlers.is_empty() => false,
         Some(NodeType::ScrollView) if node.parent.is_none() && node.handlers.is_empty() => false,
@@ -186,12 +222,12 @@ fn inspect(
         _ => {}
     }
     if read_only {
-        return Ok(Some(slot));
+        return Ok(Some(Binding { slot, input: None }));
     }
     let mut assign = Asm::new();
     assign.load_param(0).store_slot(slot);
     let assign = assign.finish();
-    let mut input = false;
+    let mut input = None;
     let mut submit = false;
     for id in node.handlers.iter() {
         let handler = plan.handler(id);
@@ -208,7 +244,7 @@ fn inspect(
             submit = true;
             continue;
         }
-        if input
+        if input.is_some()
             || handler.event != EventKind::Input
             || !handler.args.is_empty()
             || action.params.len != 1
@@ -229,13 +265,13 @@ fn inspect(
                     plan.str(state.name)
                 ));
             }
-            _ => input = true,
+            _ => input = Some(handler.action),
         }
     }
-    if !input {
+    if input.is_none() {
         return Err("supply an input action for each field".into());
     }
-    Ok(Some(slot))
+    Ok(Some(Binding { slot, input }))
 }
 
 // A display can reset selection alongside an edit. The assignment to
@@ -265,9 +301,10 @@ fn resets(plan: &Plan, body: &[u8], assign: &[u8], field: SlotsId) -> bool {
     false
 }
 
+/// Reject other actions that could overwrite an editor's draft.
 pub fn check_writers(
     plan: &Plan,
-    actions: impl IntoIterator<Item = exact_plan::ActionsId>,
+    actions: impl IntoIterator<Item = ActionsId>,
     slots: &BTreeSet<SlotsId>,
 ) -> Result<(), String> {
     for id in actions {
@@ -293,7 +330,7 @@ pub fn check_writers(
     Ok(())
 }
 
-fn scroll_only(plan: &Plan, action: exact_plan::ActionsId) -> bool {
+fn scroll_only(plan: &Plan, action: ActionsId) -> bool {
     use Opcode::{LoadDerive, LoadSlot, Number, Str};
     let mut ops = exact_plan::bytecode::instructions(plan.code(plan.action(action).body));
     while let Some(Ok(op)) = ops.next() {
@@ -310,7 +347,8 @@ fn scroll_only(plan: &Plan, action: exact_plan::ActionsId) -> bool {
     false
 }
 
-pub(crate) fn single(plan: &Plan) -> Result<(), String> {
+/// Admit one permanent editor and prove its input handler is its only writer.
+pub fn single(plan: &Plan) -> Result<(), String> {
     let mut fields = plan
         .nodes
         .iter()
@@ -328,24 +366,16 @@ pub(crate) fn single(plan: &Plan) -> Result<(), String> {
         parent = row.parent;
     }
     let mut computed = Vec::new();
-    let slot = inspect(plan, node, false, false, Surface::Display, &mut computed)?
-        .ok_or("use an editable input")?;
+    let Binding { slot, input } =
+        inspect(plan, node, false, false, Surface::Display, &mut computed)?
+            .ok_or("use an editable input")?;
     if !computed.is_empty() || plan.slot(slot).persist {
         return Err("use a local string with a constant initial value".into());
     }
-    let handler = node
-        .handlers
-        .iter()
-        .map(|id| plan.handler(id))
-        .find(|h| h.event == EventKind::Input)
-        .ok_or("supply an input action")?;
-    if plan
-        .handlers
-        .iter()
-        .filter(|h| h.action == handler.action)
-        .count()
-        != 1
-        || plan.timers.iter().any(|t| t.action == handler.action)
+    let input = input.ok_or("supply an input action")?;
+    let uses = plan.handlers.iter().filter(|h| h.action == input);
+    if uses.count() != 1
+        || plan.timers.iter().any(|t| t.action == input)
         || !plan.sequences.is_empty()
     {
         return Err("only the input can call its input action".into());
@@ -356,7 +386,7 @@ pub(crate) fn single(plan: &Plan) -> Result<(), String> {
         }
     }
     let others = (0..plan.actions.len() as u32)
-        .map(exact_plan::ActionsId)
-        .filter(|&id| id != handler.action);
+        .map(ActionsId)
+        .filter(|&id| id != input);
     check_writers(plan, others, &BTreeSet::from([slot]))
 }
